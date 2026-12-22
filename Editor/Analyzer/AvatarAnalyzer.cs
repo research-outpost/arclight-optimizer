@@ -247,7 +247,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
         // True while CheckBuilt runs the upload steps, so the upload report (UploadReport) stays quiet for that copy.
         internal static bool Building { get; private set; }
 
-        private static (List<Finding>, HashSet<string>, int, List<Finding>) CheckBuilt(GameObject root)
+        private static (List<Finding>, HashSet<string>, int, List<Finding>) CheckBuilt(GameObject root) => WithBuilt(root, null, clone =>
+        {
+            var avatar = Read(clone);
+            return (Check(clone, built: true), new HashSet<string>(avatar.Playables.SelectMany(p => p.Controller.parameters.Select(q => q.name)), StringComparer.Ordinal), SyncedBits(avatar),
+                BuildNotes(AnalyzerBuildNotes.VrcfuryStoodDown, AnalyzerBuildNotes.SkinnedWhyNot));
+        });
+
+        // Runs the upload's build steps on a hidden copy of the avatar, hands the result to use, and deletes it with everything the
+        // steps saved. prepare: changes the copy before the steps run.
+        internal static T WithBuilt<T>(GameObject root, Action<GameObject> prepare, Func<GameObject, T> use)
         {
             string temporary = "Assets/__ArclightAnalyzer_" + Guid.NewGuid().ToString("N");
             AssetDatabase.CreateFolder("Assets", Path.GetFileName(temporary));
@@ -257,6 +266,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             try
             {
                 SceneManager.MoveGameObjectToScene(clone, scene);
+                prepare?.Invoke(clone);
                 Building = true;
                 AnalyzerBuildNotes.Reset(); // A build without Arclight's passes must not show an earlier build's notes.
                 // The SDK's own entry point runs every upload hook in order; without it (no SDK found), NDMF alone.
@@ -268,9 +278,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     if (sdk != null) { if (sdk.Invoke(null, new object[] { clone }) is bool ok && !ok) throw new InvalidOperationException("A build step stopped the build. The console says which."); }
                     else AvatarProcessor.ProcessAvatar(clone);
                 }
-                var avatar = Read(clone);
-                return (Check(clone, built: true), new HashSet<string>(avatar.Playables.SelectMany(p => p.Controller.parameters.Select(q => q.name)), StringComparer.Ordinal), SyncedBits(avatar),
-                    BuildNotes(AnalyzerBuildNotes.VrcfuryStoodDown, AnalyzerBuildNotes.SkinnedWhyNot));
+                Building = false;
+                return use(clone);
             }
             finally
             {

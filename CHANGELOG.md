@@ -2,6 +2,15 @@
 
 What changed in each version, in plain words. Commits have the technical detail.
 
+## 1.9.0 (2026-12-22)
+- New option Shrink Smooth Textures (PC only, off by default): halves textures that look almost the same at half the size.
+- New option Repack Textures (PC only, off by default): makes half-empty textures smaller by moving their used parts closer together.
+- New option Remove Transparent Triangles (PC only, off by default): removes triangles whose texture is fully transparent.
+- New window Tools > Arclight > Proof: compares pictures of your avatar built with and without Arclight.
+- On PC, blend shapes that repeat each other's data store it once.
+- Meshes changed by Arclight's eye installer or island hider are now fully optimized.
+- Not tested: the new options inside VRChat, and Quest.
+
 ## 1.8.0 (2026-12-22)
 - New option Trim Mesh Precision (PC only, off by default): meshes and blend shapes download smaller, with no vertex moved more than about 0.003 mm.
 - New option Compact Textures (PC only, off by default): textures download smaller at the same size, format and texture memory. Colours shift by a few levels of 255 at most.

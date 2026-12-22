@@ -65,8 +65,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         }
 
         // One clone per material, naming every copy it uses. Renderer slots point at the clones; a material an animation swaps
-        // in keeps its own, so that state shows the original texture. Returns the number of materials cloned.
-        internal static int Repoint(GameObject root, List<Renderer> audited, Dictionary<Texture2D, Texture2D> copies, Action<Object, Object> register)
+        // in keeps its own, so that state shows the original texture. edit: further changes to a clone (original, clone). Returns the number of materials cloned.
+        internal static int Repoint(GameObject root, List<Renderer> audited, Dictionary<Texture2D, Texture2D> copies, Action<Object, Object> register, Action<Material, Material> edit = null)
         {
             var clones = new Dictionary<Material, Material>();
             foreach (var material in audited.SelectMany(r => r.sharedMaterials).Where(m => m).Distinct().ToList())
@@ -76,6 +76,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 if (properties.Length == 0) continue;
                 var copy = new Material(material) { name = material.name };
                 foreach (string property in properties) copy.SetTexture(property, copies[(Texture2D)material.GetTexture(property)]);
+                edit?.Invoke(material, copy);
                 clones[material] = copy;
                 register(material, copy);
             }

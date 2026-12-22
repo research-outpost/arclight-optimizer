@@ -70,6 +70,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             // why), and nothing else may act on it either.
             if (EditorApplication.isPlayingOrWillChangePlaymode && AutomaticTextureOptimizer.SceneReloadDisabled) return;
             state.Enabled = config.enabled;
+            // Arclight's eye installer and island hider keep an undo record on the avatar. The SDK strips it only after this build,
+            // and until then its links to the original meshes would keep every mesh pass off them.
+            if (config.enabled)
+                foreach (var record in ctx.AvatarRootObject.GetComponentsInChildren<MonoBehaviour>(true).Where(c => c && c.GetType().Namespace == "Arclight.EyeInstaller").ToList())
+                    UnityEngine.Object.DestroyImmediate(record);
             // VRCFury keeps its components until the very end of the build and marks a built avatar with VRCFuryTest.
             // Before it builds (a manual bake, or VRCFury switched off for this kind of build), the animation, parameters
             // and readers it will add are not here yet, so nothing that depends on the avatar's animation may run.
@@ -94,6 +99,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             // When a later optimizer rewrites meshes, the stream pass waits until after its merge (see VertexStreamStripper).
             if (config.enabled && config.optimizeMeshes && rivals.StructureChanges)
                 StreamRequests.Add(ctx.AvatarRootObject);
+            state.RemoveTransparentTriangles = config.enabled && config.optimizeMeshes && config.removeTransparentTriangles && GeneratedTargetValidator.IsStandalone;
+            state.RepackTextures = config.enabled && config.optimizeMeshes && config.repackTextures && GeneratedTargetValidator.IsStandalone;
+            state.ShrinkTextures = config.enabled && config.shrinkSmoothTextures && GeneratedTargetValidator.IsStandalone;
             state.CompactTextures = config.enabled && config.compactTextures && GeneratedTargetValidator.IsStandalone;
             state.TrimMeshPrecision = config.enabled && config.optimizeMeshes && config.trimMeshPrecision && GeneratedTargetValidator.IsStandalone;
             if (state.TrimMeshPrecision && rivals.StructureChanges) MeshPrecisionRequests.Add(ctx.AvatarRootObject);
@@ -106,7 +114,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             state.MenuIconMaxSize = config.enabled ? (int)config.menuIconCap : 0;
             // Quest keeps every authored size: the cap is a new route and Android device testing is unavailable.
             state.TextureSizeCap = config.enabled && GeneratedTargetValidator.IsStandalone ? (int)config.textureSizeCap : 0;
-            state.TextureSizeCapExcluded = config.enabled && state.TextureSizeCap > 0
+            state.TextureSizeCapExcluded = config.enabled && (state.TextureSizeCap > 0 || state.ShrinkTextures)
                 ? new HashSet<Texture>(config.textureSizeCapExclude.Where(t => t))
                 : null;
             // Opt-in, PC only: BC7 -> BC1 halves opaque colour textures, and the banding it can show is the avatar's call.
@@ -483,6 +491,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         string summary = "Removed " + OptimizationLog.Plural(flat.Triangles, "triangle") + " that can never cover a pixel from " + OptimizationLog.Plural(flat.Meshes, "mesh", "meshes") + ".";
                         Announce(ctx, state, summary);
                     }
+                    if (state.RemoveTransparentTriangles)
+                    {
+                        BuildTimings.Step("TransparentTriangleRemover");
+                        var clear = TransparentTriangleRemover.Run(analysis, ReplacementRegistry.Register);
+                        if (clear.Triangles > 0)
+                        {
+                            analysis.RescanReferences();
+                            string summary = "Removed " + OptimizationLog.Plural(clear.Triangles, "fully transparent triangle") + " from " + OptimizationLog.Plural(clear.Meshes, "mesh", "meshes") + ".";
+                            Announce(ctx, state, summary);
+                        }
+                    }
                     BuildTimings.Step("SubmeshCleaner");
                     var slots = SubmeshCleaner.Run(analysis, ReplacementRegistry.Register, AnimationRewriter.For(ctx));
                     if (slots.Removed + slots.Merged > 0)
@@ -615,8 +634,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 MenuIcons(ctx);
                 // Last, so the crop cuts full-resolution pixels and can bring a texture under the cap by itself.
                 CapTextures(ctx);
+                ShrinkTextures(ctx); // First: moving the parts would change which texels its patches compare.
+                RepackTextures(ctx);
                 CompactTextures(ctx);
                 TrimMeshes(ctx);
+                ShareShapes(ctx); // Last: any later pass that writes blend shapes would store them apart again.
                 BuildTimings.Step("MeshReadWrite");
                 // Like every other pass: not when Arclight is off, removed, or declined (Avatar Optimizer, Play Mode without scene reload).
                 int unreadable = ctx.GetState<SubstitutionState>().Enabled
@@ -708,13 +730,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             Announce(ctx, state, summary);
         }
 
-        // After the size cap, on the textures that ship. A failure or a cancel leaves every texture as it was.
-        private static void CompactTextures(BuildContext ctx)
+        // Runs an opt-in texture pass on a fresh scan, with its own progress window. False when it was cancelled or failed, which
+        // the report says; what it had finished by then stays.
+        private static bool TexturePass(BuildContext ctx, SubstitutionState state, string title, float progressAt, Action<ScanResult, AvatarAnalysis, OptimizationProgress> run)
         {
-            var state = ctx.GetState<SubstitutionState>();
-            if (!state.CompactTextures || state.VrcfuryPending) return;
-            BuildTimings.Step("TextureCompactor");
-            TextureCompactor.Result result;
             try
             {
                 var analysis = AvatarAnalysis.Build(ctx);
@@ -724,18 +743,53 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 finally { ControllerCommit.Preserving(ctx.AvatarRootObject, () => ctx.DeactivateExtensionContext<VirtualControllerContext>()); }
                 using (var progress = new OptimizationProgress())
                 {
-                    progress.Overall("Compacting textures", .95f);
-                    result = TextureCompactor.Run(ctx.AvatarRootObject, scan, analysis, ReplacementRegistry.Register, progress);
+                    progress.Overall(title, progressAt);
+                    run(scan, analysis, progress);
                 }
+                return true;
             }
-            catch (OperationCanceledException) { state.Report?.Add(null, "Compacting textures was cancelled; they keep their full download size."); return; }
+            catch (OperationCanceledException) { state.Report?.Add(null, title + " was cancelled; the remaining textures stay as they are."); }
             catch (Exception e)
             {
                 Debug.LogException(e);
-                state.Report?.Add(null, "Compacting textures stopped (" + e.GetType().Name + "); they keep their full download size.");
-                return;
+                state.Report?.Add(null, title + " stopped (" + e.GetType().Name + "); the remaining textures stay as they are.");
             }
-            if (result.Textures == 0) return;
+            return false;
+        }
+
+        private static void RepackTextures(BuildContext ctx)
+        {
+            var state = ctx.GetState<SubstitutionState>();
+            if (!state.RepackTextures || state.VrcfuryPending) return;
+            BuildTimings.Step("TextureRepacker");
+            TextureRepacker.Result result = null;
+            if (!TexturePass(ctx, state, "Repacking textures", .94f, (scan, analysis, progress) =>
+                result = TextureRepacker.Run(ctx.AvatarRootObject, scan, analysis, ReplacementRegistry.Register, progress)) || result.Textures == 0) return;
+            Announce(ctx, state, "Repacked " + OptimizationLog.Plural(result.Textures, "texture") + " (" + (100 - 100 * result.PixelsAfter / Math.Max(1, result.PixelsBefore)) +
+                "% fewer pixels) and moved the UVs of " + OptimizationLog.Plural(result.Meshes, "mesh", "meshes") + " to match.");
+        }
+
+        private static void ShrinkTextures(BuildContext ctx)
+        {
+            var state = ctx.GetState<SubstitutionState>();
+            if (!state.ShrinkTextures || state.VrcfuryPending) return;
+            BuildTimings.Step("TextureShrinker");
+            TextureShrinker.Result result = null;
+            if (!TexturePass(ctx, state, "Shrinking smooth textures", .92f, (scan, analysis, progress) =>
+                result = TextureShrinker.Run(ctx.AvatarRootObject, scan, analysis, ReplacementRegistry.Register, state.TextureSizeCapExcluded, progress)) || result.Textures == 0) return;
+            state.Report?.AddSavings("Shrunk textures", result.Bytes, OptimizationLog.Plural(result.Textures, "texture"), result.Unmeasured);
+            Announce(ctx, state, "Shrank " + OptimizationLog.Plural(result.Textures, "smooth texture") + " (" + (100 - 100 * result.PixelsAfter / Math.Max(1, result.PixelsBefore)) + "% fewer pixels).");
+        }
+
+        // After the size cap, on the textures that ship. A failure or a cancel leaves every texture as it was.
+        private static void CompactTextures(BuildContext ctx)
+        {
+            var state = ctx.GetState<SubstitutionState>();
+            if (!state.CompactTextures || state.VrcfuryPending) return;
+            BuildTimings.Step("TextureCompactor");
+            TextureCompactor.Result result = null;
+            if (!TexturePass(ctx, state, "Compacting textures", .95f, (scan, analysis, progress) =>
+                result = TextureCompactor.Run(ctx.AvatarRootObject, scan, analysis, ReplacementRegistry.Register, progress)) || result.Textures == 0) return;
             state.Report?.AddSavings("Compacted textures", result.Bytes, OptimizationLog.Plural(result.Textures, "texture"), result.Unmeasured);
             Announce(ctx, state, "Compacted " + OptimizationLog.Plural(result.Textures, "texture") + " (" + OptimizationLog.Plural(result.Materials, "material") + " repointed).");
         }
@@ -748,6 +802,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (!state.TrimMeshPrecision || state.VrcfuryPending) return;
             BuildTimings.Step("MeshPrecisionTrimmer");
             string summary = MeshPrecisionTrimmer.Summary(MeshPrecisionTrimmer.Run(AvatarAnalysis.Build(ctx), ReplacementRegistry.Register));
+            if (summary.Length > 0) Announce(ctx, state, summary);
+        }
+
+        // With a later mesh optimizer this waits for its merge (PostOptimizerMerge), which stores every shape apart.
+        private static void ShareShapes(BuildContext ctx)
+        {
+            var state = ctx.GetState<SubstitutionState>();
+            if (!state.OptimizeMeshes || state.VrcfuryPending) return;
+            BuildTimings.Step("BlendShapeSharer");
+            string summary = BlendShapeSharer.Summary(BlendShapeSharer.Run(AvatarAnalysis.Build(ctx), ReplacementRegistry.Register));
             if (summary.Length > 0) Announce(ctx, state, summary);
         }
 
@@ -862,11 +926,13 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         internal int MenuIconMaxSize;
         // Opt-in resolution cap for build copies of the avatar's textures (0 = authored size); PC only.
         internal int TextureSizeCap;
-        // Textures the cap leaves at their authored size (the component's Exclude Textures From Cap list).
+        // Textures the cap and the shrinker leave at their authored size (the component's Exclude Textures From Cap list).
         internal HashSet<Texture> TextureSizeCapExcluded;
         // Opt-in Vorbis re-encode of uncompressed clips (see AudioCompressor).
         internal bool CompressAudio;
         internal float AudioQuality = .7f;
+        // Opt-in, PC only: see TransparentTriangleRemover, TextureRepacker and TextureShrinker.
+        internal bool RemoveTransparentTriangles, RepackTextures, ShrinkTextures;
         // Opt-in reuse of near-identical compressed blocks (see TextureCompactor); PC only.
         internal bool CompactTextures;
         // Opt-in rounding of vertex data (see MeshPrecisionTrimmer); PC only.

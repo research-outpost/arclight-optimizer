@@ -165,6 +165,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (deltas.Frames > 0) notes.Add($"Removed normal and tangent deltas the mesh has no channel for from {OptimizationLog.Plural(deltas.Frames, "blend shape frame")} after d4rk's merge.");
             if (deltas.DroppedFrames > 0) notes.Add($"Removed {OptimizationLog.Plural(deltas.DroppedFrames, "blend shape frame")} that only repeated their neighbours' interpolation, after d4rk's merge.");
             if (trim && MeshPrecisionTrimmer.Summary(MeshPrecisionTrimmer.Run(analysis, save, afterD4rk: true, eligible: owned)) is string trimmed && trimmed.Length > 0) notes.Add(trimmed);
+            // Last: every pass above that writes blend shapes stores them apart again.
+            if (BlendShapeSharer.Summary(BlendShapeSharer.Run(analysis, save, afterD4rk: true, eligible: owned)) is string shared && shared.Length > 0) notes.Add(shared);
             return notes;
         }
     }

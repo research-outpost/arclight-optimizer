@@ -70,103 +70,15 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             result = result ?? new Result();
             if (!analysis.Complete) return result;
             var renderers = root.GetComponentsInChildren<Renderer>(true);
-            // Union-find over textures and (material, basis) pairs.
-            var parent = new Dictionary<object, object>();
-            object Find(object x) { if (!parent.TryGetValue(x, out var p)) { parent[x] = x; return x; } return p == x ? x : parent[x] = Find(p); }
-            void Union(object a, object b) => parent[Find(a)] = Find(b);
-            var bad = new HashSet<object>();
-            var groups = new Dictionary<Texture, TextureGroup>();
-            var bases = new HashSet<(Material, string)>();
-            var paths = new List<(TextureUsageRecord Use, SamplingPath Path)>();
-
-            foreach (var group in scan.Groups)
-            {
-                if (!(group.Source is Texture2D)) continue;
-                groups[group.Source] = group;
-                Find(group.Source);
-                if (group.Warning != null || scan.Duplicates.ContainsValue(group.Source)) bad.Add(group.Source);
-                foreach (var use in group.Uses)
-                {
-                    if (use.FromAnimation || use.Sampling.NotSampled) continue; // Swapped-in materials keep their textures.
-                    if (!use.Sampling.Supported || use.Texture != group.Source || !use.Material) { bad.Add(group.Source); continue; }
-                    foreach (var path in use.Sampling.GetPaths())
-                    {
-                        if (path.Basis == null || path.AnimatedTransforms != null)
-                        {
-                            bad.Add(group.Source);
-                            if (path.Basis == null && use.Sampling.CropReason != null)
-                            {
-                                if (!result.WhyNot.TryGetValue(use.Sampling.CropReason, out var named)) result.WhyNot[use.Sampling.CropReason] = named = new List<string>();
-                                if (!named.Contains(use.Material.name)) named.Add(use.Material.name);
-                            }
-                            // An animated transform is dropped here without a word today, so a report could only say
-                            // "not cropped" for the whole material. Name the reason, and keep it honest: where the
-                            // animation reaches every texel there is nothing to earn, so it is not a missing feature.
-                            else if (path.AnimatedTransforms != null)
-                            {
-                                string why = ReachesWholeTexture(path)
-                                    ? "an animated UV transform reaches every part of the texture, so a crop would keep all of it"
-                                    : "an animated UV transform is not cropped (its curves would have to be rewritten)";
-                                if (!result.WhyNot.TryGetValue(why, out var named)) result.WhyNot[why] = named = new List<string>();
-                                if (!named.Contains(use.Material.name)) named.Add(use.Material.name);
-                            }
-                            continue;
-                        }
-                        var node = (use.Material, path.Basis);
-                        bases.Add(node);
-                        Union(group.Source, node);
-                        paths.Add((use, path));
-                    }
-                }
-            }
-            // An animated texture slot is never cropped: whatever the slot currently holds, the animation curve
-            // restores a source texture object through the slot's rewritten tiling/offset, which changes what is
-            // drawn or leaves the crop saving nothing. A swapped-in material whose own slots are not in the scan
-            // would keep the original next to the crop (this pass never rewrites object curves), so its whole
-            // texture group is kept too.
-            foreach (var group in scan.Groups)
-                foreach (var use in group.Uses)
-                    if (use.FromAnimation && use.Material)
-                    {
-                        var own = bases.Where(b => b.Item1 == use.Material).ToList();
-                        if (own.Any()) foreach (var node in own) bad.Add(node);
-                        else bad.Add(group.Source);
-                    }
-            // A material is cropped only if every texture it holds takes part (unless never sampled).
-            foreach (var material in bases.Select(b => b.Item1).Distinct())
-                foreach (string property in material.GetTexturePropertyNames())
-                {
-                    var texture = material.GetTexture(property);
-                    if (!texture) continue;
-                    if (!groups.TryGetValue(texture, out var group)) { bad.Add(bases.First(b => b.Item1 == material)); continue; }
-                    if (!group.ActiveUses.Any()) continue; // Never-sampled textures stay as they are.
-                    // A texture this material reads only through an audited lookup that no rewritten tiling/offset can move
-                    // (lilToon matcaps) stays as it is without holding back the material's other textures.
-                    var here = group.Uses.Where(u => u.Material == material && !u.Sampling.NotSampled).ToList();
-                    if (here.Count > 0 && here.All(u => u.Sampling.ReadsNoOtherTransform && !u.Sampling.Supported)) continue;
-                    Union(texture, bases.First(b => b.Item1 == material));
-                }
-            // Coverage only knows mesh and skinned mesh renderers: a particle or line renderer's UVs are invisible
-            // to the rasterizer, so its materials are never cropped. Meshes need no Read/Write check here — the
-            // read-only MeshData API snapshots imported meshes in the Editor regardless of the flag.
-            foreach (var renderer in renderers.Where(r => !(r is MeshRenderer) && !(r is SkinnedMeshRenderer)))
-                foreach (var material in renderer.sharedMaterials)
-                    foreach (var node in bases.Where(b => b.Item1 == material)) bad.Add(node);
-            foreach (var x in bad.ToList()) bad.Add(Find(x));
-
+            var components = Linked(renderers, scan, result.WhyNot, out var groups);
             var croppedSources = new HashSet<Texture>();
             // Textures of one material often share every sampling path (a main map and its normal map), so their coverage is built once.
             // The crop pass reuses the generation pass's cache when given one: the keys pin content, not the pass.
             var coverage = coverageCache ?? new UvCoverageCache();
             bool android = EditorUserBuildSettings.activeBuildTarget == BuildTarget.Android;
-            var components =parent.Keys.ToList().GroupBy(Find).Where(c => !bad.Contains(c.Key)).ToList();
-            foreach (var component in components)
+            foreach (var (textures, rewritten, componentPaths) in components)
             {
                 progress?.CheckCancelled(); // A cancel must not wait for the next rasterize/PNG decode.
-                var textures = component.OfType<Texture2D>().ToList();
-                var rewritten = new HashSet<(Material, string)>(component.OfType<ValueTuple<Material, string>>());
-                if (textures.Count == 0 || rewritten.Count == 0) continue;
-                var componentPaths = paths.Where(p => rewritten.Contains((p.Use.Material, p.Path.Basis))).ToList();
                 // No lookup may also read another tiling/offset that is being rewritten.
                 if (componentPaths.Any(p => (p.Path.Dependencies ?? new[] { p.Path.Basis }).Any(d => d != p.Path.Basis && rewritten.Contains((p.Use.Material, d))))) continue;
                 if (rewritten.Any(b => renderers.Any(r => r.sharedMaterials.Contains(b.Item1) &&
@@ -234,6 +146,108 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             CollapseUniform(renderers, scan, croppedSources, register, folder, result, progress);
             progress?.CheckCancelled(); // A cancel during the collapse sub-pass must reach the caller.
             return result;
+        }
+
+        // The textures that can only move together: linked through a material that samples both or a tiling/offset both are read
+        // through. Only sets whose every lookup is audited and not animated, on materials no animation swaps in and no other kind
+        // of renderer holds. TextureCropper cuts a set to one part, TextureRepacker moves its islands. whyNot gains the materials
+        // whose lookups an adapter's own gate kept out. anySource: also textures whose source file or importer the crop could not
+        // redo, for a caller that only moves the finished data.
+        internal static List<(List<Texture2D> Textures, HashSet<(Material, string)> Bases, List<(TextureUsageRecord Use, SamplingPath Path)> Paths)> Linked(
+            Renderer[] renderers, ScanResult scan, Dictionary<string, List<string>> whyNot, out Dictionary<Texture, TextureGroup> groups, bool anySource = false)
+        {
+            // Union-find over textures and (material, basis) pairs.
+            var parent = new Dictionary<object, object>();
+            object Find(object x) { if (!parent.TryGetValue(x, out var p)) { parent[x] = x; return x; } return p == x ? x : parent[x] = Find(p); }
+            void Union(object a, object b) => parent[Find(a)] = Find(b);
+            var bad = new HashSet<object>();
+            groups = new Dictionary<Texture, TextureGroup>();
+            var bases = new HashSet<(Material, string)>();
+            var paths = new List<(TextureUsageRecord Use, SamplingPath Path)>();
+
+            foreach (var group in scan.Groups)
+            {
+                if (!(group.Source is Texture2D)) continue;
+                groups[group.Source] = group;
+                Find(group.Source);
+                if (group.Warning != null && !(anySource && group.Status == "Importer blocked") || scan.Duplicates.ContainsValue(group.Source)) bad.Add(group.Source);
+                foreach (var use in group.Uses)
+                {
+                    if (use.FromAnimation || use.Sampling.NotSampled) continue; // Swapped-in materials keep their textures.
+                    if (!use.Sampling.Supported || use.Texture != group.Source || !use.Material) { bad.Add(group.Source); continue; }
+                    foreach (var path in use.Sampling.GetPaths())
+                    {
+                        if (path.Basis == null || path.AnimatedTransforms != null)
+                        {
+                            bad.Add(group.Source);
+                            if (path.Basis == null && use.Sampling.CropReason != null)
+                            {
+                                if (!whyNot.TryGetValue(use.Sampling.CropReason, out var named)) whyNot[use.Sampling.CropReason] = named = new List<string>();
+                                if (!named.Contains(use.Material.name)) named.Add(use.Material.name);
+                            }
+                            // An animated transform is dropped here without a word today, so a report could only say
+                            // "not cropped" for the whole material. Name the reason, and keep it honest: where the
+                            // animation reaches every texel there is nothing to earn, so it is not a missing feature.
+                            else if (path.AnimatedTransforms != null)
+                            {
+                                string why = ReachesWholeTexture(path)
+                                    ? "an animated UV transform reaches every part of the texture, so a crop would keep all of it"
+                                    : "an animated UV transform is not cropped (its curves would have to be rewritten)";
+                                if (!whyNot.TryGetValue(why, out var named)) whyNot[why] = named = new List<string>();
+                                if (!named.Contains(use.Material.name)) named.Add(use.Material.name);
+                            }
+                            continue;
+                        }
+                        var node = (use.Material, path.Basis);
+                        bases.Add(node);
+                        Union(group.Source, node);
+                        paths.Add((use, path));
+                    }
+                }
+            }
+            // An animated texture slot is never cropped: whatever the slot currently holds, the animation curve
+            // restores a source texture object through the slot's rewritten tiling/offset, which changes what is
+            // drawn or leaves the crop saving nothing. A swapped-in material whose own slots are not in the scan
+            // would keep the original next to the crop (this pass never rewrites object curves), so its whole
+            // texture group is kept too.
+            foreach (var group in scan.Groups)
+                foreach (var use in group.Uses)
+                    if (use.FromAnimation && use.Material)
+                    {
+                        var own = bases.Where(b => b.Item1 == use.Material).ToList();
+                        if (own.Any()) foreach (var node in own) bad.Add(node);
+                        else bad.Add(group.Source);
+                    }
+            // A material is cropped only if every texture it holds takes part (unless never sampled).
+            foreach (var material in bases.Select(b => b.Item1).Distinct())
+                foreach (string property in material.GetTexturePropertyNames())
+                {
+                    var texture = material.GetTexture(property);
+                    if (!texture) continue;
+                    if (!groups.TryGetValue(texture, out var group)) { bad.Add(bases.First(b => b.Item1 == material)); continue; }
+                    if (!group.ActiveUses.Any()) continue; // Never-sampled textures stay as they are.
+                    // A texture this material reads only through an audited lookup that no rewritten tiling/offset can move
+                    // (lilToon matcaps) stays as it is without holding back the material's other textures.
+                    var here = group.Uses.Where(u => u.Material == material && !u.Sampling.NotSampled).ToList();
+                    if (here.Count > 0 && here.All(u => u.Sampling.ReadsNoOtherTransform && !u.Sampling.Supported)) continue;
+                    Union(texture, bases.First(b => b.Item1 == material));
+                }
+            // Coverage only knows mesh and skinned mesh renderers: a particle or line renderer's UVs are invisible
+            // to the rasterizer, so its materials are never cropped. Meshes need no Read/Write check here — the
+            // read-only MeshData API snapshots imported meshes in the Editor regardless of the flag.
+            foreach (var renderer in renderers.Where(r => !(r is MeshRenderer) && !(r is SkinnedMeshRenderer)))
+                foreach (var material in renderer.sharedMaterials)
+                    foreach (var node in bases.Where(b => b.Item1 == material)) bad.Add(node);
+            foreach (var x in bad.ToList()) bad.Add(Find(x));
+
+            var linked = new List<(List<Texture2D>, HashSet<(Material, string)>, List<(TextureUsageRecord, SamplingPath)>)>();
+            foreach (var component in parent.Keys.ToList().GroupBy(Find).Where(c => !bad.Contains(c.Key)))
+            {
+                var textures = component.OfType<Texture2D>().ToList();
+                var rewritten = new HashSet<(Material, string)>(component.OfType<ValueTuple<Material, string>>());
+                if (textures.Count > 0 && rewritten.Count > 0) linked.Add((textures, rewritten, paths.Where(p => rewritten.Contains((p.Use.Material, p.Path.Basis))).ToList()));
+            }
+            return linked;
         }
 
         // A texture that is one colour everywhere (often what clearing leaves) reads that colour at every lookup, mip
@@ -423,6 +437,31 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 read.ReadPixels(new Rect(0, 0, w, h), 0, 0);
                 read.Apply();
                 return read.GetPixels();
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+                RenderTexture.ReleaseTemporary(target);
+                Object.DestroyImmediate(read);
+            }
+        }
+
+        // The alpha the GPU reads at full resolution (8 bits), bottom row first.
+        internal static byte[] ReadAlpha(Texture2D texture)
+        {
+            int w = texture.width, h = texture.height;
+            var target = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+            var previous = RenderTexture.active;
+            var read = new Texture2D(w, h, TextureFormat.RGBA32, false, true);
+            try
+            {
+                Graphics.Blit(texture, target);
+                RenderTexture.active = target;
+                read.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+                var pixels = read.GetRawTextureData<Color32>();
+                var alpha = new byte[w * h];
+                for (int i = 0; i < alpha.Length; i++) alpha[i] = pixels[i].a;
+                return alpha;
             }
             finally
             {

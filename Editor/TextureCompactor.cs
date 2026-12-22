@@ -58,11 +58,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return result;
         }
 
-        private static bool Eligible(Texture2D texture) =>
+        internal static bool Eligible(Texture2D texture) =>
             (texture.format == TextureFormat.BC7 || texture.format == TextureFormat.DXT5 || texture.format == TextureFormat.DXT1 || texture.format == TextureFormat.BC4) &&
             Mathf.IsPowerOfTwo(texture.width) && Mathf.IsPowerOfTwo(texture.height) && Math.Min(texture.width, texture.height) >= MinimumSize &&
-            AssetDatabase.IsMainAsset(texture) && AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(texture)) is TextureImporter importer &&
-            importer.textureType == TextureImporterType.Default;
+            AssetDatabase.IsMainAsset(texture) && (AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(texture)) is TextureImporter importer
+                ? importer.textureType == TextureImporterType.Default : MadeFromEligible(AssetDatabase.GetAssetPath(texture)));
+
+        // A shrunk copy, or a repacked one of a texture that was not a normal map.
+        private static bool MadeFromEligible(string path) => TextureShrinker.IsGenerated(path) || GeneratedFiles.HasMarker<AssetImporter>(path, TextureRepacker.ColourMarker);
 
         // The compacted copy, or null when the texture cannot be read or the copy does not measure smaller. The copy is named by
         // the hash of everything it is made from, so a later build with the same texture and UVs only looks it up.
@@ -114,13 +117,32 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         private static Texture2D Write(Texture2D source, byte[] raw, bool[] sampled, List<(TextureWrapMode U, TextureWrapMode V)> wraps, string output, string userData)
         {
-            var work = new Texture2D(source.width, source.height, source.format, source.mipmapCount, !source.isDataSRGB) { name = source.name };
+            var mips = Decode(source, raw);
+            return mips == null ? null : Save(source, source.width, source.height, source.mipmapCount, Compact(raw, source.format, source.width, source.height, mips, sampled, wraps), output, userData);
+        }
+
+        // Every mip level's texels, or null when the data does not fill the texture's own layout.
+        internal static Color32[][] Decode(Texture2D source, byte[] raw)
+        {
+            var work = new Texture2D(source.width, source.height, source.format, source.mipmapCount, !source.isDataSRGB);
             try
             {
                 if (work.GetRawTextureData<byte>().Length != raw.Length) return null;
                 work.LoadRawTextureData(raw);
-                var compact = Compact(raw, source.format, source.width, source.height, Enumerable.Range(0, source.mipmapCount).Select(work.GetPixels32).ToArray(), sampled, wraps);
-                work.LoadRawTextureData(compact);
+                return Enumerable.Range(0, source.mipmapCount).Select(work.GetPixels32).ToArray();
+            }
+            finally { Object.DestroyImmediate(work); }
+        }
+
+        // Writes compressed data of the given size as a texture asset with the source's format and settings, and returns it once it
+        // reloads with the same bytes and settings (null otherwise).
+        internal static Texture2D Save(Texture2D source, int width, int height, int mips, byte[] data, string output, string userData)
+        {
+            var work = new Texture2D(width, height, source.format, mips, !source.isDataSRGB) { name = source.name };
+            try
+            {
+                if (work.GetRawTextureData<byte>().Length != data.Length) return null;
+                work.LoadRawTextureData(data);
                 using (var from = new SerializedObject(source))
                 using (var to = new SerializedObject(work))
                 {
@@ -134,9 +156,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 AssetDatabase.ImportAsset(output, ImportAssetOptions.ForceSynchronousImport);
                 var made = AssetDatabase.LoadAssetAtPath<Texture2D>(output);
                 var importer = AssetImporter.GetAtPath(output);
-                if (!made || importer == null || made.graphicsFormat != source.graphicsFormat || made.mipmapCount != source.mipmapCount || made.isReadable ||
+                if (!made || importer == null || made.graphicsFormat != source.graphicsFormat || made.mipmapCount != mips || made.isReadable ||
                     made.streamingMipmaps != source.streamingMipmaps || made.wrapModeU != source.wrapModeU || made.wrapModeV != source.wrapModeV ||
-                    made.filterMode != source.filterMode || made.anisoLevel != source.anisoLevel || !made.GetRawTextureData().SequenceEqual(compact))
+                    made.filterMode != source.filterMode || made.anisoLevel != source.anisoLevel || !made.GetRawTextureData().SequenceEqual(data))
                 {
                     AssetDatabase.DeleteAsset(output);
                     return null;

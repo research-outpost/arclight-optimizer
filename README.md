@@ -10,7 +10,7 @@ Smaller, lighter VRChat avatars, optimized on a copy at build time. By default y
 - **Duplicates**: identical textures, materials, clips, meshes and audio are merged.
 - **Meshes**: merges compatible meshes and bones that never move, turns single-bone accessories into plain meshes, and removes unused geometry and material slots.
 - **Unused things**: removes objects, renderers, audio, PhysBones, colliders, contacts, constraints, bones and animator parameters that can never do anything. Expression parameters always stay.
-- **Blend shapes**: bakes in shapes nothing changes and merges shapes that always move together, at the same weight or a fixed ratio of it.
+- **Blend shapes**: bakes in shapes nothing changes and merges shapes that always move together, at the same weight or a fixed ratio of it. On PC, shapes that repeat each other's data store it once.
 - **Animator**: merges simple layers and toggles into fewer layers.
 - **PhysBones**: pauses PhysBones while their outfit is hidden, and replaces end bones that only mark a point with the PhysBone's endpoint.
 - **Other**: lowers Max Particles to what can actually be alive, stores identical-channel stereo audio as mono, trims animation keys that change nothing, and converts Unity constraints to VRChat constraints.
@@ -28,6 +28,10 @@ It runs automatically on build and in Play Mode. Your source assets are never mo
 - **Sync budget**: synced bits used out of 256.
 
 It also checks the avatar as uploaded, so Modular Avatar and VRCFury additions count. Fix buttons (**Add**, **Remove**, **Clear**) only run when pressed, support Undo, and back up changed files for **Fix history**. **Ignore** hides a card.
+
+### Arclight Proof
+
+**Tools → Arclight → Proof** shows what Arclight changed on your avatar. It builds hidden copies with and without Arclight, takes pictures of both in every menu state, hand gesture and mouth shape, and lists the ones that differ, worst first. Movement, particles, sound and other lighting aren't compared. Thin differences along seams and edges are usually the edge repair described under **Details**.
 
 ```
 https://research-outpost.github.io/arclight-optimizer-vpm/index.json
@@ -53,6 +57,9 @@ Each of these trades some quality for size, so it's off until you choose it. Che
 - **MMD Support** (on by default): keeps the blend shapes MMD dance worlds use and the first three FX layers, which those worlds switch off. Turn it off to let Arclight optimize both; the face then won't move in those worlds, and some toggles may stop working there.
 - **Unified Bounds**: gives every skinned mesh one shared bounding box, so nothing vanishes up close and more meshes can merge. Meshes may draw when just off screen.
 - **Trim Mesh Precision** (PC only): rounds vertex positions, normals and UVs to steps too small to see, so meshes and blend shapes compress better. No vertex moves more than about 0.003 mm.
+- **Remove Transparent Triangles** (PC only): removes triangles whose texture is fully transparent, on lilToon cutout and transparent materials. Faint edges they showed from a distance, and shadows they cast, go too. With d4rk Avatar Optimizer, lilToon fur strands on the same mesh can fall slightly differently.
+- **Shrink Smooth Textures** (PC only): halves textures that look the same at half the size, like soft masks. Up close, colours can differ by about 4 levels of 255 on average in the worst spot. Normal maps are never changed, and **Exclude Textures From Cap** keeps single textures at full size.
+- **Repack Textures** (PC only): moves the used parts of half-empty textures closer together, so they become a quarter or a half smaller. Only for textures used on plain lilToon or Standard materials, and only when it saves at least a fifth. Large textures stay exact up close; small masks are compressed again, and seams can show faintly from a distance.
 - **Compact Textures** (PC only): reuses compressed blocks that look almost the same, so textures download smaller. Size, format and texture memory stay the same. Colours shift by at most about 5 levels of 255, and 99.9% of texels by 3 or fewer; check smooth skin close up. Normal maps are never changed.
 - **Compress Audio**: re-encodes uncompressed clips as Vorbis at the chosen **Audio Quality**, about a tenth of the size, with some quality loss.
 - **Texture Size Cap** (PC only): shrinks textures above 1024, 2048 or 4096 px in the build, so they look softer when displayed large. Textures also used by particles, trails, lines, excluded objects or animation-swapped materials keep full size, and **Exclude Textures From Cap** names single textures to keep at full size while the rest are capped.
@@ -91,7 +98,7 @@ Each of these trades some quality for size, so it's off until you choose it. Che
 
 ## Limitations
 
-- No atlasing; the only resolution reduction is the opt-in **Texture Size Cap**.
+- Textures of different materials are never combined into one. Resolution is only reduced by the opt-in **Texture Size Cap** and **Shrink Smooth Textures**.
 - Sources: 8- or 16-bit PNG, PSD, TGA, TIFF, BMP and JPEG, for normal maps too. Other formats (EXR/HDR, DDS/KTX, animated PNG, cubemaps and texture arrays) are kept.
 - Matcaps, ramps, unknown sampling and untrackable texture animation are kept.
 - Quest textures keep their formats; Quest builds are untested on a device.

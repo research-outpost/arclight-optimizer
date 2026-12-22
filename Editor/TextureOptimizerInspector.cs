@@ -25,6 +25,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 "Gives all skinned meshes one shared bounding box, so nothing vanishes up close and more meshes can merge. Cost: meshes may draw when just off screen. Excluded meshes and meshes on stretching, scaled or constrained bones keep their own."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.trimMeshPrecision)), new GUIContent("Trim Mesh Precision",
                 "PC only. Rounds vertex positions, normals and UVs to steps too small to see (no vertex moves more than about 0.003 mm), so meshes and blend shapes compress better."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.removeTransparentTriangles)), new GUIContent("Remove Transparent Triangles",
+                "PC only, lilToon cutout and transparent materials. Removes triangles whose texture is fully transparent. Faint edges they showed from a distance, and shadows they cast, go too."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.compressAudio)), new GUIContent("Compress Audio",
                 "Compresses uncompressed audio in the build to about a tenth of the size, with some quality loss."));
             using (new EditorGUI.DisabledScope(!serializedObject.FindProperty(nameof(AvatarTextureOptimizer.compressAudio)).boolValue))
@@ -46,14 +48,18 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (EditorGUI.EndChangeCheck()) menuIconCap.enumValueIndex = capIndex;
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.narrowOpaqueTextures)), new GUIContent("Narrow Opaque Textures",
                 "PC only. Stores high-quality (BC7) opaque colour textures as BC1, half the size. Very smooth gradients can band; check close up before uploading. Normal maps and textures with used alpha are untouched."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.repackTextures)), new GUIContent("Repack Textures",
+                "PC only, lilToon and Standard. Moves the used parts of half-empty textures closer together, so the textures become a quarter or a half smaller. Detail stays exact up close; seams can show faintly from a distance."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.shrinkSmoothTextures)), new GUIContent("Shrink Smooth Textures",
+                "PC only. Halves textures that look the same at half the size, like soft masks. Only a close look can differ, by a few levels of 255. Normal maps and textures in Exclude Textures From Cap are untouched."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.compactTextures)), new GUIContent("Compact Textures",
                 "PC only. Reuses compressed blocks that look almost the same, so textures download smaller; their size, format and memory stay the same. Colours shift by a level or two of 255; check smooth skin close up before uploading. Normal maps are untouched."));
             using (new EditorGUI.DisabledScope(!serializedObject.FindProperty(nameof(AvatarTextureOptimizer.narrowOpaqueTextures)).boolValue))
                 EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.narrowOpaqueExclude)), new GUIContent("Exclude Textures From Narrowing",
                     "Textures Narrow Opaque Textures keeps in BC7. Use it for one texture whose gradients band; the exact DXT5 to BC1 step still applies."), true);
-            using (new EditorGUI.DisabledScope(textureSizeCap.enumValueIndex == (int)TextureSizeCap.Off))
+            using (new EditorGUI.DisabledScope(textureSizeCap.enumValueIndex == (int)TextureSizeCap.Off && !serializedObject.FindProperty(nameof(AvatarTextureOptimizer.shrinkSmoothTextures)).boolValue))
                 EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.textureSizeCapExclude)), new GUIContent("Exclude Textures From Cap",
-                    "Textures the Texture Size Cap keeps at their authored size. Use it for one texture that looks too soft once capped; every other optimization still applies to it."), true);
+                    "Textures the Texture Size Cap and Shrink Smooth Textures keep at their authored size. Use it for one texture that looks too soft; every other optimization still applies to it."), true);
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.exclude)), new GUIContent("Exclude Objects",
                 "Objects Arclight leaves alone, with everything under them: no renderer, mesh, material, texture, bone, PhysBone, contact, particle or audio change or removal. Use it if an automatic decision is ever wrong for an object."), true);
             serializedObject.ApplyModifiedProperties();

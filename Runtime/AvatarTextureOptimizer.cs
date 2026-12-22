@@ -66,8 +66,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer
         public bool narrowOpaqueTextures;
         [Tooltip("Textures Narrow Opaque Textures keeps in BC7. Use it for one texture whose gradients band, without turning the option off for the avatar. The lossless DXT5 to BC1 step is unaffected.")]
         public System.Collections.Generic.List<Texture2D> narrowOpaqueExclude = new System.Collections.Generic.List<Texture2D>();
+        [Tooltip("Halve textures that look the same at half the size (soft masks, flat colours). The full-size mip level is dropped; nothing is compressed again. Only a close look can differ, by a few levels of 255. PC only.")]
+        public bool shrinkSmoothTextures;
+        [Tooltip("Move the used parts of half-empty textures closer together, so the textures become a half or a quarter smaller. Full-resolution detail stays exact; seams can show faintly from a distance. lilToon and Standard, PC only.")]
+        public bool repackTextures;
         [Tooltip("Make textures download smaller by reusing compressed blocks that look almost the same. Size, format and texture memory stay the same; colours shift by a level or two of 255. Look at smooth skin close up before uploading. PC only.")]
         public bool compactTextures;
+        [Tooltip("Remove triangles whose texture is fully transparent, so they no longer count or draw. Faint edges they showed from a distance, and shadows they cast, go too. lilToon cutout and transparent materials, PC only.")]
+        public bool removeTransparentTriangles;
         [Tooltip("Round vertex positions, normals and UVs to steps too small to see (no vertex moves more than about 0.003 mm), so meshes and blend shapes compress better. PC only.")]
         public bool trimMeshPrecision;
         [Tooltip("Re-encode uncompressed (PCM) audio clips as Vorbis in the built avatar. Cuts music and voice lines by roughly an order of magnitude; the sound changes by the codec's loss.")]

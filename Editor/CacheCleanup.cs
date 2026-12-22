@@ -111,6 +111,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             PrepareTracked(plan, folder + "/MenuIcons", MenuIconOptimizer.IsGenerated, decodeCopies: false, ownerMarker: MenuIconOptimizer.Marker);
             PrepareTracked(plan, folder + "/Capped", path => CappedCopy.IsGenerated(path, CappedCopy.Marker), decodeCopies: false, ownerMarker: CappedCopy.Marker);
             PrepareTracked(plan, folder + "/Compact", TextureCompactor.IsGenerated, decodeCopies: false, ownerMarker: TextureCompactor.Marker);
+            PrepareTracked(plan, folder + "/Repacked", TextureRepacker.IsGenerated, decodeCopies: false, ownerMarker: TextureRepacker.Marker);
+            PrepareTracked(plan, folder + "/Shrunk", TextureShrinker.IsGenerated, decodeCopies: false, ownerMarker: TextureShrinker.Marker);
             PrepareTracked(plan, folder + "/Crops", TextureCropper.IsGenerated, decodeCopies: false, ownerMarker: "ArclightCrop:");
             return plan;
         }

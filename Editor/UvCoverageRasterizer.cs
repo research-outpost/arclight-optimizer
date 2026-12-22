@@ -485,6 +485,20 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return Math.Max(p, Math.Max(q, r)) >= center - radius - 1e-8 && Math.Min(p, Math.Min(q, r)) <= center + radius + 1e-8;
         }
 
+        // Whether the triangle overlaps any set texel of the mask, under the sampler's wrap modes. A triangle too large to walk counts
+        // as overlapping.
+        internal static bool Touches(bool[] mask, int width, int height, Vector2 a, Vector2 b, Vector2 c, TextureWrapMode wrapU, TextureWrapMode wrapV)
+        {
+            Point p = new Point((double)a.x * width, (double)a.y * height), q = new Point((double)b.x * width, (double)b.y * height), r = new Point((double)c.x * width, (double)c.y * height);
+            double x0 = Math.Floor(Math.Min(p.X, Math.Min(q.X, r.X))), x1 = Math.Floor(Math.Max(p.X, Math.Max(q.X, r.X)));
+            double y0 = Math.Floor(Math.Min(p.Y, Math.Min(q.Y, r.Y))), y1 = Math.Floor(Math.Max(p.Y, Math.Max(q.Y, r.Y)));
+            if (!((x1 - x0 + 1) * (y1 - y0 + 1) <= MaxPixels) || !(Math.Abs(x0) + Math.Abs(y0) < 1e9)) return true; // Also NaN.
+            for (int y = (int)y0; y <= (int)y1; y++)
+                for (int x = (int)x0; x <= (int)x1; x++)
+                    if (mask[WrapIndex(y, height, wrapV) * width + WrapIndex(x, width, wrapU)] && Overlaps(p, q, r, x, y)) return true;
+            return false;
+        }
+
         // Square dilation is a conservative superset of a circular radius, including diagonal protection.
         public static bool[] Pad(bool[] source, int width, int height, int radius, TextureWrapMode u, TextureWrapMode v, Action cancel = null) =>
             Pad(source, width, height, radius, radius, u, v, cancel);
