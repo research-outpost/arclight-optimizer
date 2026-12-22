@@ -10,12 +10,15 @@ using Object = UnityEngine.Object;
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
     // Opt-in (Repack Textures, PC only): moves the used parts of a set of textures (TextureCropper.Linked) closer together, into
-    // half or three quarters of the size, and the meshes' UVs with them. Cropping can only cut a texture whose used parts
-    // already lie in one corner; this handles the ones that are half empty all over.
-    //  - The texture is a grid of Cells x Cells. A part is a connected area of cells the meshes read, with a cell of padding
-    //    around it, and moves by whole cells without turning or scaling. The mip levels where a cell is whole compression blocks
-    //    are moved as compressed blocks, so nothing is encoded again and those levels show the same texels exactly. A texture
-    //    under 1024 texels has none; its texels are moved and encoded again, under 256 texels enlarged first.
+    // the smallest size (in eighths of each side) that holds them, and the meshes' UVs with them. Cropping can only cut a texture
+    // whose used parts already lie in one corner; this handles the ones that are half empty all over.
+    //  - The texture is a grid of Coarse x Coarse cells. A part is a connected area of cells the meshes read, with a cell of
+    //    padding around it, and moves by whole cells without turning or scaling. The mip levels where a cell is whole compression
+    //    blocks are moved as compressed blocks, so nothing is encoded again and those levels show the same texels exactly. A
+    //    texture under 1024 texels has none; its texels are moved and encoded again, under 256 texels enlarged first.
+    //  - A grid of Fine x Fine cells keeps parts apart that lie closer together, with half the padding. It is used where it saves
+    //    clearly more, on a set with a texture of 2048 texels or more and none of 1024, which would no longer move as blocks.
+    //  - A triangle in another whole tile of a repeating texture is read in the first tile, where it shows the same.
     //  - The smaller levels are averaged from them and encoded, as on import. They blend neighbouring parts, which are different
     //    neighbours now: that can show as a faint line on a seam from a distance, so this is not lossless.
     //  - Only lilToon's plain entries and Standard, where every lookup of a material is UV0 through the same tiling and
@@ -29,10 +32,24 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         internal const string Marker = "ArclightRepacked:", ColourMarker = Marker + "colour:"; // Colour: later texture passes may edit it.
         internal static bool IsGenerated(string path) => GeneratedFiles.HasMarker<AssetImporter>(path, Marker);
 
-        private const string Version = "repack-v1";
-        private const int Cells = 256, Raster = 4; // Raster: samples per cell that find which cells the meshes read.
-        private const int Side = Cells + 2; // One ring of cells outside the texture: what filtering reads past its edge.
-        private const float Outside = .25f / Cells;
+        private const string Version = "repack-v2";
+        private const int Coarse = 256, Fine = 512, Steps = 8, Raster = 4; // Raster: samples per cell that find which cells the meshes read.
+        private const float FineGain = 1f / 16; // Of the old size: what the finer grid must save beyond the coarse one.
+
+        // A set's parts on a grid of Cells x Cells, the size in cells they are packed into, and where on the texture each vertex reads.
+        private sealed class Layout
+        {
+            public readonly int Cells, Side; // Side: with one ring of cells outside the texture, which filtering reads past its edge.
+            public readonly Dictionary<Mesh, Dictionary<int, Vector2>> Positions = new Dictionary<Mesh, Dictionary<int, Vector2>>();
+            public List<Part> Parts;
+            public int Width, Height;
+            public Layout(int cells) { Cells = cells; Side = cells + 2; }
+            public float Share => (float)Width * Height / (Cells * Cells);
+
+            // Texels of a texture's side in one cell: at least one, for which a smaller texture is enlarged.
+            public int PerCell(int side) => Math.Max(1, side / Cells);
+            public bool Inside(float value) => value >= -.25f / Cells && value <= 1 + .25f / Cells; // False for NaN.
+        }
 
         // A connected area of cells. Its mask is Width x Height from (X, Y), and it moves to (ToX, ToY).
         internal sealed class Part { public int X, Y, Width, Height, ToX, ToY; public bool[] Mask; public int Area; }
@@ -63,29 +80,29 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 if (moving.Count == 0 || moving.Any(t => !Movable(t, raws[t])) ||
                     materials.Any(m => !m.GetTexturePropertyNames().Any(p => moving.Contains(m.GetTexture(p) as Texture2D)))) continue;
 
-                var positions = new Dictionary<Mesh, Dictionary<int, Vector2>>();
-                var parts = Parts(targets, positions, progress);
-                if (parts == null) continue;
                 var smallest = paths.Aggregate(Vector2Int.zero, (size, p) => Vector2Int.Max(size, p.Use.Sampling.MinCropSize));
-                var layout = new[] { (W: Cells / 2, H: Cells), (W: Cells, H: Cells / 2), (W: Cells * 3 / 4, H: Cells), (W: Cells, H: Cells * 3 / 4) }
-                    .Where(l => moving.All(t => PerCell(t.width) * l.W >= smallest.x && PerCell(t.height) * l.H >= smallest.y) &&
-                        moving.Sum(t => (long)PerCell(t.width) * l.W * PerCell(t.height) * l.H) <= moving.Sum(t => (long)t.width * t.height) * 4 / 5) // Less is not worth it.
-                    .Select(l => (Size: l, Fits: Pack(parts, l.W, l.H))).FirstOrDefault(l => l.Fits);
-                if (!layout.Fits) continue;
+                bool repeatU = paths.All(p => p.Path.WrapU(p.Use.Texture) == TextureWrapMode.Repeat), repeatV = paths.All(p => p.Path.WrapV(p.Use.Texture) == TextureWrapMode.Repeat);
+                var layout = Arrange(Coarse, targets, moving, smallest, repeatU, repeatV, progress);
+                if (moving.Any(t => Math.Min(t.width, t.height) >= 2048) && moving.All(t => Math.Min(t.width, t.height) != 1024))
+                {
+                    var fine = Arrange(Fine, targets, moving, smallest, repeatU, repeatV, progress);
+                    if (fine != null && (layout == null || fine.Share <= layout.Share - FineGain)) layout = fine;
+                }
+                if (layout == null) continue;
 
                 // Everything is made before anything on the avatar changes.
                 var copies = new Dictionary<Texture2D, Texture2D>();
                 foreach (var texture in moving)
                 {
                     progress?.CheckCancelled();
-                    var copy = Make(texture, raws[texture], parts, layout.Size.W, layout.Size.H);
+                    var copy = Make(texture, raws[texture], layout);
                     if (!copy) break;
                     copies[texture] = copy;
                 }
                 if (copies.Count < moving.Count) continue;
                 foreach (var target in targets)
                 {
-                    var copy = Move(target.Key, positions[target.Key], parts, layout.Size.W, layout.Size.H);
+                    var copy = Move(target.Key, layout);
                     register(target.Key, copy);
                     MeshUsers.Assign(rebuildable[target.Key], copy);
                     // Another set can move other submeshes of the same mesh.
@@ -182,52 +199,75 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         private static bool Blocks(TextureFormat format) => format == TextureFormat.BC7 || format == TextureFormat.DXT5 || format == TextureFormat.DXT1 ||
             format == TextureFormat.BC4 || format == TextureFormat.BC5;
 
-        // Texels of a texture's side in one cell: at least one, for which a smaller texture is enlarged.
-        private static int PerCell(int side) => Math.Max(1, side / Cells);
-
         private static bool Movable(Texture2D texture, byte[] raw) => Blocks(texture.format) && Mathf.IsPowerOfTwo(texture.width) && Mathf.IsPowerOfTwo(texture.height) &&
-            Math.Min(texture.width, texture.height) >= 4 && raw.Length > 0 && texture.filterMode != FilterMode.Point &&
+            Math.Min(texture.width, texture.height) >= 4 && raw.Length > 0 &&
             (texture.mipmapCount == 1 || texture.mipmapCount == Levels(texture.width, texture.height));
 
         private static int Levels(int width, int height) => Mathf.FloorToInt(Mathf.Log(Math.Max(width, height), 2) + 1e-4f) + 1;
 
-        // The connected areas of cells the meshes read, with their padding, and where on the texture each vertex reads; null when
-        // that is outside the texture, or in two places.
-        private static List<Part> Parts(Dictionary<Mesh, Dictionary<int, Vector4>> targets, Dictionary<Mesh, Dictionary<int, Vector2>> positions, OptimizationProgress progress)
+        // The set packed into the smallest size that holds every part, or null when none is worth it.
+        private static Layout Arrange(int cells, Dictionary<Mesh, Dictionary<int, Vector4>> targets, List<Texture2D> moving, Vector2Int smallest, bool repeatU, bool repeatV, OptimizationProgress progress)
         {
-            const int size = Side * Raster;
+            var layout = new Layout(cells);
+            layout.Parts = Parts(layout, targets, repeatU, repeatV, progress);
+            if (layout.Parts == null || layout.Parts.Count == 0) return null;
+            long before = moving.Sum(t => (long)t.width * t.height), perCell = moving.Sum(t => (long)layout.PerCell(t.width) * layout.PerCell(t.height));
+            var sizes = from a in Enumerable.Range(1, Steps) from b in Enumerable.Range(1, Steps) orderby a * b, Math.Abs(a - b) select (W: cells / Steps * a, H: cells / Steps * b);
+            foreach (var (w, h) in sizes.Where(s => perCell * s.W * s.H <= before * 4 / 5)) // Less is not worth it.
+            {
+                progress?.CheckCancelled();
+                if (moving.Any(t => layout.PerCell(t.width) * w < smallest.x || layout.PerCell(t.height) * h < smallest.y) || !Pack(layout.Parts, w, h)) continue;
+                layout.Width = w;
+                layout.Height = h;
+                return layout;
+            }
+            return null;
+        }
+
+        // The connected areas of cells the meshes read, with their padding; null when a vertex reads outside the texture, or in two
+        // places. Fills in where on the texture each vertex reads.
+        private static List<Part> Parts(Layout layout, Dictionary<Mesh, Dictionary<int, Vector4>> targets, bool repeatU, bool repeatV, OptimizationProgress progress)
+        {
+            int side = layout.Side, size = side * Raster;
             var mask = new bool[size * size];
             var budget = new CoverageBudget { CheckCancelled = progress == null ? null : (Action)progress.CheckCancelled };
             try
             {
                 foreach (var target in targets)
                 {
-                    var read = positions[target.Key] = new Dictionary<int, Vector2>();
+                    var read = layout.Positions[target.Key] = new Dictionary<int, Vector2>();
                     foreach (var submesh in target.Value)
                     {
                         var snapshot = MeshSnapshot.Read(target.Key, submesh.Key, 0);
-                        foreach (int i in snapshot.Indices)
+                        Vector2 At(int i) => Vector2.Scale(snapshot.Uvs[snapshot.Indices[i]], new Vector2(submesh.Value.x, submesh.Value.y)) + new Vector2(submesh.Value.z, submesh.Value.w);
+                        float Tile(float a, float b, float c, bool repeats) => !repeats || layout.Inside(a) && layout.Inside(b) && layout.Inside(c) ? 0 : Mathf.Floor((a + b + c) / 3);
+                        bool Reads(int i, Vector2 at)
                         {
-                            var at = Vector2.Scale(snapshot.Uvs[i], new Vector2(submesh.Value.x, submesh.Value.y)) + new Vector2(submesh.Value.z, submesh.Value.w);
-                            if (!Inside(at.x) || !Inside(at.y) || read.TryGetValue(i, out var other) && !other.Equals(at)) return null;
-                            read[i] = at;
+                            if (!layout.Inside(at.x) || !layout.Inside(at.y) || read.TryGetValue(snapshot.Indices[i], out var other) && !other.Equals(at)) return false;
+                            read[snapshot.Indices[i]] = at;
+                            return true;
                         }
-                        Vector2 At(int i) => (read[snapshot.Indices[i]] * Cells + Vector2.one) / Side;
+                        Vector2 OnGrid(Vector2 at) => (at * layout.Cells + Vector2.one) / side;
                         for (int i = 0; i < snapshot.Indices.Length; i += 3)
-                            UvCoverageRasterizer.Rasterize(mask, size, size, At(i), At(i + 1), At(i + 2), TextureWrapMode.Clamp, TextureWrapMode.Clamp, budget);
+                        {
+                            Vector2 a = At(i), b = At(i + 1), c = At(i + 2), tile = new Vector2(Tile(a.x, b.x, c.x, repeatU), Tile(a.y, b.y, c.y, repeatV));
+                            a -= tile;
+                            b -= tile;
+                            c -= tile;
+                            if (!Reads(i, a) || !Reads(i + 1, b) || !Reads(i + 2, c)) return null;
+                            UvCoverageRasterizer.Rasterize(mask, size, size, OnGrid(a), OnGrid(b), OnGrid(c), TextureWrapMode.Clamp, TextureWrapMode.Clamp, budget);
+                        }
                     }
                 }
             }
             catch (InvalidOperationException) { return null; } // No UV0, or past the analysis budget.
             mask = UvCoverageRasterizer.Pad(mask, size, size, Raster, TextureWrapMode.Clamp, TextureWrapMode.Clamp);
-            var cells = new bool[Side * Side];
-            for (int i = 0; i < mask.Length; i++) if (mask[i]) cells[i / size / Raster * Side + i % size / Raster] = true;
-            return Connected(cells);
+            var cells = new bool[side * side];
+            for (int i = 0; i < mask.Length; i++) if (mask[i]) cells[i / size / Raster * side + i % size / Raster] = true;
+            return Connected(cells, side);
         }
 
-        private static bool Inside(float value) => value >= -Outside && value <= 1 + Outside; // False for NaN.
-
-        internal static List<Part> Connected(bool[] cells)
+        private static List<Part> Connected(bool[] cells, int side)
         {
             var parts = new List<Part>();
             var seen = new bool[cells.Length];
@@ -238,27 +278,27 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 seen[start] = true;
                 for (int i = 0; i < members.Count; i++)
                 {
-                    int x = members[i] % Side, y = members[i] / Side;
+                    int x = members[i] % side, y = members[i] / side;
                     void Visit(int nx, int ny)
                     {
-                        int n = ny * Side + nx;
-                        if (nx < 0 || ny < 0 || nx >= Side || ny >= Side || !cells[n] || seen[n]) return;
+                        int n = ny * side + nx;
+                        if (nx < 0 || ny < 0 || nx >= side || ny >= side || !cells[n] || seen[n]) return;
                         seen[n] = true;
                         members.Add(n);
                     }
                     Visit(x - 1, y); Visit(x + 1, y); Visit(x, y - 1); Visit(x, y + 1);
                 }
-                int x0 = members.Min(m => m % Side), x1 = members.Max(m => m % Side), y0 = members.Min(m => m / Side), y1 = members.Max(m => m / Side);
+                int x0 = members.Min(m => m % side), x1 = members.Max(m => m % side), y0 = members.Min(m => m / side), y1 = members.Max(m => m / side);
                 var part = new Part { X = x0, Y = y0, Width = x1 - x0 + 1, Height = y1 - y0 + 1, Area = members.Count };
                 part.Mask = new bool[part.Width * part.Height];
-                foreach (int m in members) part.Mask[(m / Side - y0) * part.Width + m % Side - x0] = true;
+                foreach (int m in members) part.Mask[(m / side - y0) * part.Width + m % side - x0] = true;
                 parts.Add(part);
             }
             return parts;
         }
 
         // Places every part without overlap, in the first order (largest area, height, width or box first) that fits.
-        internal static bool Pack(List<Part> parts, int width, int height)
+        private static bool Pack(List<Part> parts, int width, int height)
         {
             if (parts.Sum(p => p.Area) > width * height || parts.Any(p => p.Width > width || p.Height > height)) return false;
             foreach (var key in new Func<Part, int>[] { p => p.Area, p => p.Height, p => p.Width, p => p.Width * p.Height })
@@ -288,20 +328,21 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return false;
         }
 
-        private static Mesh Move(Mesh mesh, Dictionary<int, Vector2> positions, List<Part> parts, int width, int height)
+        private static Mesh Move(Mesh mesh, Layout layout)
         {
-            var owner = new Part[Side * Side];
-            foreach (var part in parts)
-                for (int i = 0; i < part.Mask.Length; i++) if (part.Mask[i]) owner[(part.Y + i / part.Width) * Side + part.X + i % part.Width] = part;
+            int side = layout.Side;
+            var owner = new Part[side * side];
+            foreach (var part in layout.Parts)
+                for (int i = 0; i < part.Mask.Length; i++) if (part.Mask[i]) owner[(part.Y + i / part.Width) * side + part.X + i % part.Width] = part;
             // UV0 can hold more than two values per vertex.
             var all = new List<Vector4>();
             mesh.GetUVs(0, all);
-            foreach (var pair in positions)
+            foreach (var pair in layout.Positions[mesh])
             {
                 int v = pair.Key;
-                double x = (double)pair.Value.x * Cells + 1, y = (double)pair.Value.y * Cells + 1;
-                var part = owner[Math.Min(Side - 1, (int)y) * Side + Math.Min(Side - 1, (int)x)];
-                all[v] = new Vector4((float)((x - part.X + part.ToX) / width), (float)((y - part.Y + part.ToY) / height), all[v].z, all[v].w);
+                double x = (double)pair.Value.x * layout.Cells + 1, y = (double)pair.Value.y * layout.Cells + 1;
+                var part = owner[Math.Min(side - 1, (int)y) * side + Math.Min(side - 1, (int)x)];
+                all[v] = new Vector4((float)((x - part.X + part.ToX) / layout.Width), (float)((y - part.Y + part.ToY) / layout.Height), all[v].z, all[v].w);
             }
             var copy = Object.Instantiate(mesh);
             copy.name = mesh.name;
@@ -315,10 +356,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         }
 
         // The repacked copy, cached by everything it is made from; null when it could not be written as it should be.
-        private static Texture2D Make(Texture2D source, byte[] raw, List<Part> parts, int width, int height)
+        private static Texture2D Make(Texture2D source, byte[] raw, Layout layout)
         {
-            string layout = string.Join(";", parts.Select(p => p.X + "," + p.Y + "," + p.ToX + "," + p.ToY + "," + p.Width + "," + string.Concat(p.Mask.Select(m => m ? '1' : '0'))));
-            string hash = FingerprintService.Hash(raw, System.Text.Encoding.UTF8.GetBytes(string.Join("|", Version, layout, width, height, source.width, source.height, source.graphicsFormat, source.mipmapCount,
+            string parts = string.Join(";", layout.Parts.Select(p => p.X + "," + p.Y + "," + p.ToX + "," + p.ToY + "," + p.Width + "," + string.Concat(p.Mask.Select(m => m ? '1' : '0'))));
+            string hash = FingerprintService.Hash(raw, System.Text.Encoding.UTF8.GetBytes(string.Join("|", Version, layout.Cells, parts, layout.Width, layout.Height, source.width, source.height, source.graphicsFormat, source.mipmapCount,
                 source.wrapModeU, source.wrapModeV, source.filterMode, source.anisoLevel, source.mipMapBias, source.streamingMipmaps, source.streamingMipmapsPriority)));
             string output = GeneratedFiles.OutputPath(Folder, GeneratedFiles.SafeName(source.name), hash, "_repacked.asset"), mark = (TextureCompactor.Eligible(source) ? ColourMarker : Marker) + hash;
             if (output == null) return null;
@@ -327,42 +368,63 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (!copy || AssetImporter.GetAtPath(output).userData != mark)
             {
                 if (File.Exists(LongPath.For(output)) && !AssetDatabase.DeleteAsset(output)) return null;
-                int w = PerCell(source.width) * width, h = PerCell(source.height) * height, mips = source.mipmapCount == 1 ? 1 : Levels(w, h);
-                var data = Compose(source, raw, parts, width, height, w, h, mips);
+                int w = layout.PerCell(source.width) * layout.Width, h = layout.PerCell(source.height) * layout.Height, mips = source.mipmapCount == 1 ? 1 : Levels(w, h);
+                var data = Compose(source, raw, layout, w, h, mips);
                 copy = data == null ? null : TextureCompactor.Save(source, w, h, mips, data, output, mark);
                 if (!copy) return null;
             }
             CacheUsage.MarkUsed(output);
+            SourceTexels.Derive(copy, source, levels => Enumerable.Range(0, copy.mipmapCount).Select(level => level < levels.Length ? MoveTexels(source, levels[level], layout, level) : null).ToArray());
             return copy;
         }
 
+        // A level's uncompressed texels, moved like its blocks; null for a level that was not moved as whole blocks.
+        private static byte[] MoveTexels(Texture2D source, byte[] texels, Layout layout, int level)
+        {
+            int grid = layout.Cells, cw = (source.width >> level) / grid, ch = (source.height >> level) / grid;
+            if (texels == null || !MovesBlocks(source, grid, level)) return null;
+            int from = cw * grid, to = cw * layout.Width;
+            var moved = new byte[to * ch * layout.Height * 4];
+            foreach (var c in MovedCells(source, layout))
+                for (int row = 0; row < ch; row++)
+                    Buffer.BlockCopy(texels, ((c.FromY * ch + row) * from + c.FromX * cw) * 4, moved, ((c.Y * ch + row) * to + c.X * cw) * 4, cw * 4);
+            return moved;
+        }
+
+        // Whether a cell is whole compression blocks at this level.
+        private static bool MovesBlocks(Texture2D source, int grid, int level) =>
+            source.width >> level >= grid * 4 && source.height >> level >= grid * 4 && (source.width >> level) % (grid * 4) == 0 && (source.height >> level) % (grid * 4) == 0;
+
+        // Every moved cell: from (texture cells, wrapped in from the ring) to.
+        private static (int FromX, int FromY, int X, int Y)[] MovedCells(Texture2D source, Layout layout) =>
+            layout.Parts.SelectMany(p => Enumerable.Range(0, p.Mask.Length).Where(i => p.Mask[i]).Select(i => (
+                Wrapped(p.X + i % p.Width - 1, layout.Cells, source.wrapModeU), Wrapped(p.Y + i / p.Width - 1, layout.Cells, source.wrapModeV),
+                p.ToX + i % p.Width, p.ToY + i / p.Width))).ToArray();
+
         private static int Wrapped(int at, int size, TextureWrapMode mode) => mode == TextureWrapMode.Repeat ? (at + size) % size : Math.Max(0, Math.Min(size - 1, at));
 
-        private static byte[] Compose(Texture2D source, byte[] raw, List<Part> parts, int width, int height, int w, int h, int mips)
+        private static byte[] Compose(Texture2D source, byte[] raw, Layout layout, int w, int h, int mips)
         {
-            int block = (int)GraphicsFormatUtility.GetBlockSize(source.graphicsFormat);
-            // Every moved cell: from (texture cells, wrapped in from the ring) to.
-            var cells = parts.SelectMany(p => Enumerable.Range(0, p.Mask.Length).Where(i => p.Mask[i]).Select(i => (
-                FromX: Wrapped(p.X + i % p.Width - 1, Cells, source.wrapModeU), FromY: Wrapped(p.Y + i / p.Width - 1, Cells, source.wrapModeV),
-                X: p.ToX + i % p.Width, Y: p.ToY + i / p.Width))).ToArray();
+            int grid = layout.Cells, block = (int)GraphicsFormatUtility.GetBlockSize(source.graphicsFormat);
+            var cells = MovedCells(source, layout);
             using (var stream = new MemoryStream())
             {
                 int level = 0, offset = 0;
                 for (; level < mips; level++)
                 {
-                    int cw = (source.width >> level) / Cells / 4, ch = (source.height >> level) / Cells / 4; // Blocks per cell.
-                    if (cw == 0 || ch == 0 || (source.width >> level) % (Cells * 4) != 0 || (source.height >> level) % (Cells * 4) != 0) break;
-                    int from = cw * Cells, to = cw * width;
-                    var data = new byte[to * ch * height * block];
+                    if (!MovesBlocks(source, grid, level)) break;
+                    int cw = (source.width >> level) / grid / 4, ch = (source.height >> level) / grid / 4; // Blocks per cell.
+                    int from = cw * grid, to = cw * layout.Width;
+                    var data = new byte[to * ch * layout.Height * block];
                     foreach (var c in cells)
                         for (int row = 0; row < ch; row++)
                             Buffer.BlockCopy(raw, offset + ((c.FromY * ch + row) * from + c.FromX * cw) * block, data, ((c.Y * ch + row) * to + c.X * cw) * block, cw * block);
                     stream.Write(data, 0, data.Length);
-                    offset += from * ch * Cells * block;
+                    offset += from * ch * grid * block;
                 }
                 if (level < mips)
                 {
-                    var tail = Tail(source, raw, cells, width, height, w, h, level, mips);
+                    var tail = Tail(source, raw, layout, cells, w, h, level, mips);
                     if (tail == null) return null;
                     stream.Write(tail, 0, tail.Length);
                 }
@@ -372,7 +434,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         // The levels from first on, averaged from the one above the way an import does (colour in linear light), without the
         // cells no part fills: those take the colour around them, so they do not darken their neighbours.
-        private static byte[] Tail(Texture2D source, byte[] raw, (int FromX, int FromY, int X, int Y)[] cells, int width, int height, int w, int h, int first, int mips)
+        private static byte[] Tail(Texture2D source, byte[] raw, Layout layout, (int FromX, int FromY, int X, int Y)[] cells, int w, int h, int first, int mips)
         {
             var decoded = TextureCompactor.Decode(source, raw);
             if (decoded == null) return null;
@@ -382,7 +444,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             int start = Math.Max(0, first - 1); // With no moved level, full resolution is moved as texels and encoded too.
             var levels = new List<(int W, int H, Vector4[] Sum, float[] Weight)>();
             {
-                int lw = w >> start, lh = h >> start, sw = source.width >> start, sh = source.height >> start, cw = PerCell(sw), ch = PerCell(sh);
+                int lw = w >> start, lh = h >> start, sw = source.width >> start, sh = source.height >> start, cw = layout.PerCell(sw), ch = layout.PerCell(sh);
+                int across = cw * layout.Cells, down = ch * layout.Cells;
                 // An enlarged side reads between its texels, as the GPU does between two of them.
                 Vector4 Texel(int x, int y)
                 {
@@ -391,7 +454,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 }
                 Vector4 Read(int x, int y)
                 {
-                    float u = (x + .5f) * sw / (cw * Cells) - .5f, v = (y + .5f) * sh / (ch * Cells) - .5f;
+                    if (source.filterMode == FilterMode.Point) return Texel(x * sw / across, y * sh / down);
+                    float u = (x + .5f) * sw / across - .5f, v = (y + .5f) * sh / down - .5f;
                     int x0 = Mathf.FloorToInt(u), y0 = Mathf.FloorToInt(v);
                     return Vector4.Lerp(Vector4.Lerp(Texel(x0, y0), Texel(x0 + 1, y0), u - x0), Vector4.Lerp(Texel(x0, y0 + 1), Texel(x0 + 1, y0 + 1), u - x0), v - y0);
                 }

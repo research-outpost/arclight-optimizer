@@ -12,8 +12,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
     // are noise that bundle compression cannot shrink; as zeros they cost almost nothing. The vertex layout stays the same.
     //  - Positions: at most 1/2^18 m (3.8 um) on the avatar, whatever scale the mesh is drawn at; blend shape deltas a quarter
     //    of that, because several shapes add up. One step for the whole mesh, so vertices at the same place stay together.
-    //  - Normals and tangents: 1/2^13. Vectors shorter than 0.5 are kept, since rounding would turn them further.
-    //  - UV0: 1/2^18, 1/64 of a texel at 4096. Only the first two components: the others, and UV1-UV7, can carry packed data.
+    //  - Normals: 1/2^12, tangents 1/2^11 (0.02 degrees). Vectors shorter than 0.5 are kept, since rounding would turn them further.
+    //  - Bone weights and computed vertex colours: 1/2^12 (see RoundWeights and RoundColours).
+    //  - UV0: 1/2^17, 1/64 of a texel at 2048. Only the first two components: the others, and UV1-UV7, can carry packed data.
     //    Unity stores some meshes' UVs as half floats (Vertex Compression), where a tiny change can tip a value over to the
     //    next half, up to 2 texels away; a UV that would change its half keeps its exact value.
     // Runs on the final meshes: after texture coverage was measured on the exact UVs, and after a later optimizer's merge.
@@ -34,7 +35,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             public readonly List<string> Hidden = new List<string>();
         }
 
-        private const double PositionStep = 1.0 / (1 << 18), DirectionStep = 1.0 / (1 << 13), UvStep = 1.0 / (1 << 18);
+        private const double PositionStep = 1.0 / (1 << 18), DirectionStep = 1.0 / (1 << 12), TangentStep = 1.0 / (1 << 11), UvStep = 1.0 / (1 << 17),
+            ColourStep = 1.0 / (1 << 12), WeightStep = 1.0 / (1 << 12);
         private const float HiddenScale = .01f;
 
         internal static Result Run(AvatarAnalysis analysis, Action<Object, Object> register, bool afterD4rk = false, Func<Mesh, bool> eligible = null)
@@ -56,7 +58,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         }
 
         internal static string Summary(Result result) =>
-            (result.Meshes > 0 ? "Trimmed the precision of " + OptimizationLog.Plural(result.Meshes, "mesh", "meshes") + "; no vertex moved more than about 0.003 mm." : "") +
+            (result.Meshes > 0 ? "Trimmed the precision of " + OptimizationLog.Plural(result.Meshes, "mesh", "meshes") + "; no vertex moved more than about 0.003 mm (0.03 mm in a pose)." : "") +
             (result.Meshes > 0 && result.Hidden.Count > 0 ? " " : "") +
             (result.Hidden.Count > 0 ? "Mesh precision kept on " + OptimizationLog.FirstNames(result.Hidden, 20) + ": hidden by scale, so the size it shows at is unknown." : "");
 
@@ -92,8 +94,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     int stride = data.GetVertexBufferStride(stream.Key) / 4;
                     foreach (var d in stream)
                     {
+                        if (d.attribute == VertexAttribute.Color) { changed |= RoundColours(values, data.GetVertexAttributeOffset(d.attribute) / 4, stride, d.dimension); continue; }
+                        if (d.attribute == VertexAttribute.BlendWeight) { changed |= RoundWeights(values, data.GetVertexAttributeOffset(d.attribute) / 4, stride); continue; }
                         bool direction = d.attribute == VertexAttribute.Normal || d.attribute == VertexAttribute.Tangent;
-                        double size = d.attribute == VertexAttribute.Position ? step : direction ? DirectionStep : UvStep;
+                        double size = d.attribute == VertexAttribute.Position ? step : d.attribute == VertexAttribute.Tangent ? TangentStep : direction ? DirectionStep : UvStep;
                         int count = Math.Min(d.dimension, d.attribute == VertexAttribute.TexCoord0 ? 2 : 3); // A tangent's w is only a sign.
                         for (int at = data.GetVertexAttributeOffset(d.attribute) / 4; at < values.Length; at += stride)
                         {
@@ -119,11 +123,53 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         }
 
         private static bool Trimmed(VertexAttributeDescriptor d) => d.format == VertexAttributeFormat.Float32 &&
-            (d.attribute == VertexAttribute.TexCoord0 ? d.dimension >= 2 : d.dimension >= 3 &&
+            (d.attribute == VertexAttribute.TexCoord0 ? d.dimension >= 2 : d.attribute == VertexAttribute.Color || d.attribute == VertexAttribute.BlendWeight && d.dimension == 4 || d.dimension >= 3 &&
                 (d.attribute == VertexAttribute.Position || d.attribute == VertexAttribute.Normal || d.attribute == VertexAttribute.Tangent));
 
         // + 0f turns a negative zero into zero, so all zeros share the same bytes. NaN and infinity stay as they are.
         private static float Round(float value, double step) => (float)(Math.Round(value / step) * step) + 0f;
+
+        // Colours a tool computed (smoothed outline normals). One on a step of 1/255 can be a number a shader counts with, and stays.
+        private static bool RoundColours(float[] values, int offset, int stride, int count)
+        {
+            bool changed = false;
+            for (int at = offset; at < values.Length; at += stride)
+                for (int i = at; i < at + count; i++)
+                {
+                    double steps = values[i] * 255.0;
+                    if (!(values[i] > 0 && values[i] < 1) || Math.Abs(steps - Math.Round(steps)) < 1e-4) continue;
+                    float rounded = Round(values[i], ColourStep);
+                    changed |= rounded != values[i];
+                    values[i] = rounded;
+                }
+            return changed;
+        }
+
+        // The largest weight takes up what the others lost, so they still add up to 1. The step is a quarter of the weight below
+        // which Unity's importer drops a bone.
+        private static bool RoundWeights(float[] values, int offset, int stride)
+        {
+            bool changed = false;
+            for (int at = offset; at < values.Length; at += stride)
+            {
+                int most = at;
+                float sum = 0;
+                for (int i = at; i < at + 4; i++) { sum += values[i]; if (values[i] > values[most]) most = i; }
+                if (!(Math.Abs(sum - 1) < 1e-4f)) continue;
+                float rest = 1;
+                for (int i = at; i < at + 4; i++)
+                {
+                    if (i == most) continue;
+                    float rounded = Round(values[i], WeightStep);
+                    changed |= rounded != values[i];
+                    values[i] = rounded;
+                    rest -= rounded;
+                }
+                changed |= values[most] != rest;
+                values[most] = rest;
+            }
+            return changed;
+        }
 
         private static bool TrimShapes(Mesh mesh, Mesh copy, (bool Normals, bool Tangents)[] stored, double step)
         {

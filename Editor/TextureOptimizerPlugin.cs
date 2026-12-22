@@ -27,6 +27,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     // an aborted build leaves its entries behind, so clear the sets and the mirrors before anything
                     // this build may request.
                     MergeRequests.BeginBuild(); KeyReductionRequests.BeginBuild(); StreamRequests.BeginBuild(); MmdLayerRequests.BeginBuild(); MeshPrecisionRequests.BeginBuild();
+                    SourceTexels.BeginBuild();
                     BundleSizeEstimator.BeginBuild(); // A failed size estimate is tried again each build.
                     // Re-assert the callback order the late hook depends on (idempotent and cheap).
                     RivalState.EnsureOrderingBeforeLate();

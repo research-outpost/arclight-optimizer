@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Threading.Tasks;
+using Unity.Collections;
 using UnityEditor;
 using UnityEditorInternal;
 using UnityEngine;
@@ -13,12 +13,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
     // Opt-in (Compact Textures, PC only): makes a texture's compressed data repeat itself, which the bundle's own compression
     // then stores almost for free. Format, size, mips and texture memory stay the same; only the download shrinks. The blocks
     // are edited directly, so nothing is encoded a second time:
-    //  - a block that nearly equals one shortly before it becomes that block (mean squared error at most 0.5 per channel, in
-    //    levels of 255; DXT5's alpha and colour halves are matched apart). Fully opaque and fully clear alpha stay exact.
+    //  - a block becomes an earlier one, or takes part of an earlier one, where that is about as near the source image as the
+    //    importer's own block was (see BlockReuse for how near). Fully opaque and fully clear alpha stay exact.
     //  - a block no lookup can reach becomes the most common such block. Reach is measured at every mip level: the sampled
     //    texels plus Band texels of that level, enough for 16x anisotropic filtering and MSAA at an island's edge.
     // Runs after the size cap, on the textures that ship. Left alone: whatever the size cap could not replace everywhere,
-    // menu icons, normal maps, sizes that are not powers of two, and formats other than BC7, DXT5, DXT1 and BC4. A texture
+    // menu icons, normal maps, imported sizes that are not powers of two, and formats other than BC7, DXT5, DXT1 and BC4. A texture
     // whose sampling is unknown (a matcap) only gets the first step.
     internal static class TextureCompactor
     {
@@ -28,8 +28,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         internal const string Marker = "ArclightCompact:";
         internal static bool IsGenerated(string path) => GeneratedFiles.HasMarker<AssetImporter>(path, Marker);
 
-        private const string Version = "compact-v1";
-        private const int Band = 16, Window = 2048, MinimumSize = 128;
+        private const string Version = "compact-v2";
+        private const int Band = 16, MinimumSize = 128;
 
         internal static Result Run(GameObject root, ScanResult scan, AvatarAnalysis analysis, Action<Object, Object> register, OptimizationProgress progress = null)
         {
@@ -60,11 +60,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         internal static bool Eligible(Texture2D texture) =>
             (texture.format == TextureFormat.BC7 || texture.format == TextureFormat.DXT5 || texture.format == TextureFormat.DXT1 || texture.format == TextureFormat.BC4) &&
-            Mathf.IsPowerOfTwo(texture.width) && Mathf.IsPowerOfTwo(texture.height) && Math.Min(texture.width, texture.height) >= MinimumSize &&
+            Math.Min(texture.width, texture.height) >= MinimumSize &&
             AssetDatabase.IsMainAsset(texture) && (AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(texture)) is TextureImporter importer
-                ? importer.textureType == TextureImporterType.Default : MadeFromEligible(AssetDatabase.GetAssetPath(texture)));
+                ? importer.textureType == TextureImporterType.Default && Mathf.IsPowerOfTwo(texture.width) && Mathf.IsPowerOfTwo(texture.height)
+                : MadeFromEligible(AssetDatabase.GetAssetPath(texture)));
 
-        // A shrunk copy, or a repacked one of a texture that was not a normal map.
+        // A shrunk copy, or a repacked one of a texture that was not a normal map. A repacked side can be any eighth of a power of two.
         private static bool MadeFromEligible(string path) => TextureShrinker.IsGenerated(path) || GeneratedFiles.HasMarker<AssetImporter>(path, TextureRepacker.ColourMarker);
 
         // The compacted copy, or null when the texture cannot be read or the copy does not measure smaller. The copy is named by
@@ -78,7 +79,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             // An unknown lookup, or UVs past the analysis budget: every block counts as reachable.
             try { if (group != null && group.Warning == null && group.ActiveUses.Any()) reach = UvCoverageCache.CreateKey(group, source.width, source.height, 0, false, null); }
             catch (InvalidOperationException) { }
-            string hash = FingerprintService.Hash(raw, System.Text.Encoding.UTF8.GetBytes(string.Join("|", Version, reach ?? "all", source.width, source.height,
+            string hash = FingerprintService.Hash(raw, System.Text.Encoding.UTF8.GetBytes(string.Join("|", Version, SourceTexels.Key(source), reach ?? "all", source.width, source.height,
                 source.graphicsFormat, source.mipmapCount, source.wrapModeU, source.wrapModeV, source.filterMode, source.anisoLevel, source.mipMapBias, source.streamingMipmaps, source.streamingMipmapsPriority)));
             string kept = Version + ":" + hash;
             if (NotUniform.Known(kept)) return null; // Did not measure smaller before (the same memo as other refused textures).
@@ -117,8 +118,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         private static Texture2D Write(Texture2D source, byte[] raw, bool[] sampled, List<(TextureWrapMode U, TextureWrapMode V)> wraps, string output, string userData)
         {
-            var mips = Decode(source, raw);
-            return mips == null ? null : Save(source, source.width, source.height, source.mipmapCount, Compact(raw, source.format, source.width, source.height, mips, sampled, wraps), output, userData);
+            var data = Compact(raw, source.format, source.width, source.height, source.mipmapCount, SourceTexels.Of(source), sampled, wraps);
+            return Save(source, source.width, source.height, source.mipmapCount, data, output, userData);
         }
 
         // Every mip level's texels, or null when the data does not fill the texture's own layout.
@@ -170,50 +171,27 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             finally { if (work) Object.DestroyImmediate(work); }
         }
 
-        // One independently decoded part of a block: DXT5 stores alpha and colour apart, the other formats have one part.
-        // Limit: the largest summed squared difference that still counts as the same.
-        private readonly struct Part
+        // texels: the source's texels of each level (null for none). sampled: the texels of level 0 any lookup lands on, or null for all.
+        internal static byte[] Compact(byte[] raw, TextureFormat format, int width, int height, int mips, byte[][] texels, bool[] sampled, List<(TextureWrapMode U, TextureWrapMode V)> wraps)
         {
-            internal readonly int Offset, Size, First, Channels, Limit;
-            internal Part(int offset, int size, int first, int channels, int limit) { Offset = offset; Size = size; First = first; Channels = channels; Limit = limit; }
-        }
-
-        private static (int BlockSize, Part[] Parts) Layout(TextureFormat format)
-        {
-            switch (format)
+            int blockSize = format == TextureFormat.DXT1 || format == TextureFormat.BC4 ? 8 : 16, start = 0;
+            using (var output = new NativeArray<byte>(raw, Allocator.TempJob))
             {
-                case TextureFormat.BC7: return (16, new[] { new Part(0, 16, 0, 4, 32) });
-                case TextureFormat.DXT5: return (16, new[] { new Part(0, 8, 3, 1, 8), new Part(8, 8, 0, 3, 24) });
-                case TextureFormat.DXT1: return (8, new[] { new Part(0, 8, 0, 4, 24) }); // Alpha is 0 or 255 here, so it never differs in a match.
-                default: return (8, new[] { new Part(0, 8, 0, 1, 8) }); // BC4
-            }
-        }
-
-        // mips: the decoded texels of every level. sampled: the texels of level 0 any lookup lands on, or null for all.
-        internal static byte[] Compact(byte[] raw, TextureFormat format, int width, int height, Color32[][] mips, bool[] sampled, List<(TextureWrapMode U, TextureWrapMode V)> wraps)
-        {
-            var output = (byte[])raw.Clone();
-            var (blockSize, parts) = Layout(format);
-            var jobs = new List<Action>();
-            int start = 0;
-            for (int level = 0; level < mips.Length; level++)
-            {
-                int w = Math.Max(1, width >> level), h = Math.Max(1, height >> level), at = start;
-                int blocks = (w + 3) / 4 * ((h + 3) / 4);
-                start += blocks * blockSize;
-                if (level > 0 && sampled != null) sampled = Halve(sampled, Math.Max(1, width >> (level - 1)), Math.Max(1, height >> (level - 1)), w, h);
-                if (w < 8 || h < 8) continue; // A few bytes, read by everything far away.
-                var texels = mips[level];
-                var reached = sampled;
-                jobs.Add(() =>
+                for (int level = 0; level < mips; level++)
                 {
-                    var keep = reached == null ? null : Reached(reached, w, h, wraps);
-                    if (keep != null) Clear(output, at, blockSize, keep);
-                    foreach (var part in parts) Reuse(output, at, blockSize, part, texels, w, h, keep);
-                });
+                    int w = Math.Max(1, width >> level), h = Math.Max(1, height >> level), size = (w + 3) / 4 * ((h + 3) / 4) * blockSize;
+                    if (level > 0 && sampled != null) sampled = Halve(sampled, Math.Max(1, width >> (level - 1)), Math.Max(1, height >> (level - 1)), w, h);
+                    if (w >= 8 && h >= 8 && w % 4 == 0 && h % 4 == 0) // Else a few bytes, read by everything far away.
+                    {
+                        var blocks = output.GetSubArray(start, size);
+                        var keep = sampled == null ? null : Reached(sampled, w, h, wraps);
+                        if (keep != null) Clear(blocks, blockSize, keep);
+                        BlockReuse.Run(blocks, format, w / 4, h / 4, texels?[level], keep);
+                    }
+                    start += size;
+                }
+                return output.ToArray();
             }
-            Parallel.Invoke(jobs.ToArray());
-            return output;
         }
 
         private static bool[] Halve(bool[] mask, int fromWidth, int fromHeight, int width, int height)
@@ -238,65 +216,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return keep;
         }
 
-        private static ulong Code(byte[] data, int at) => BitConverter.ToUInt64(data, at);
-
-        private static void Clear(byte[] data, int start, int size, bool[] keep)
+        // Every block no lookup reaches becomes the most common of them.
+        private static void Clear(NativeArray<byte> blocks, int size, bool[] keep)
         {
-            (ulong, ulong) Block(int b) => (Code(data, start + b * size), size == 16 ? Code(data, start + b * size + 8) : 0);
-            var counts = new Dictionary<(ulong, ulong), (int Count, int First)>();
-            for (int b = 0; b < keep.Length; b++)
-                if (!keep[b]) counts[Block(b)] = counts.TryGetValue(Block(b), out var seen) ? (seen.Count + 1, seen.First) : (1, b);
-            if (counts.Count < 2) return;
-            var fill = new byte[size];
-            Buffer.BlockCopy(data, start + counts.Values.OrderByDescending(c => c.Count).ThenBy(c => c.First).First().First * size, fill, 0, size);
-            for (int b = 0; b < keep.Length; b++)
-                if (!keep[b]) Buffer.BlockCopy(fill, 0, data, start + b * size, size);
-        }
-
-        // Replaces each block by the closest of the last Window distinct ones when that is close enough. Differences are always
-        // taken between the original decoded texels, so they never add up.
-        private static void Reuse(byte[] data, int start, int blockSize, Part part, Color32[] texels, int width, int height, bool[] keep)
-        {
-            int across = width / 4, blocks = across * (height / 4), length = 16 * part.Channels;
-            var values = new byte[blocks * length];
-            for (int b = 0; b < blocks; b++)
-                for (int i = 0, to = b * length; i < 16; i++)
-                {
-                    var c = texels[((b / across) * 4 + (i >> 2)) * width + (b % across) * 4 + (i & 3)];
-                    for (int channel = part.First; channel < part.First + part.Channels; channel++) values[to++] = channel == 0 ? c.r : channel == 1 ? c.g : channel == 2 ? c.b : c.a;
-                }
-            // Two blocks within Limit have sums at most sqrt(Limit * length) apart, so a match is always in the same or the next bucket.
-            int bucketSize = (int)Math.Ceiling(Math.Sqrt((double)part.Limit * length));
-            var buckets = new List<(int Block, int Order)>[255 * length / bucketSize + 3];
-            var known = new Dictionary<(ulong, ulong), int>();
-            bool hasAlpha = part.First + part.Channels == 4;
-            int AlphaSum(int block) { int sum = 0; for (int i = part.Channels - 1; i < length; i += part.Channels) sum += values[block * length + i]; return sum; }
-            int order = 0;
-            for (int b = 0; b < blocks; b++)
-            {
-                if (keep != null && !keep[b]) continue;
-                int at = start + b * blockSize + part.Offset;
-                var code = (Code(data, at), part.Size == 16 ? Code(data, at + 8) : 0);
-                if (known.TryGetValue(code, out int last) && order - last < Window) continue; // Repeats already.
-                int sum = 0;
-                for (int i = b * length; i < (b + 1) * length; i++) sum += values[i];
-                int alpha = hasAlpha ? AlphaSum(b) : -1, bucket = sum / bucketSize + 1, best = part.Limit + 1, match = -1;
-                for (int near = bucket - 1; near <= bucket + 1; near++)
-                {
-                    var candidates = buckets[near];
-                    for (int c = candidates == null ? -1 : candidates.Count - 1; c >= 0 && order - candidates[c].Order < Window; c--)
-                    {
-                        int error = 0, x = b * length, y = candidates[c].Block * length;
-                        for (int i = 0; i < length && error < best; i++) { int d = values[x + i] - values[y + i]; error += d * d; }
-                        if (error >= best || (alpha == 0 || alpha == 255 * 16) && AlphaSum(candidates[c].Block) != alpha) continue;
-                        best = error;
-                        match = candidates[c].Block;
-                    }
-                }
-                if (match >= 0) { Buffer.BlockCopy(data, start + match * blockSize + part.Offset, data, at, part.Size); continue; }
-                (buckets[bucket] ??= new List<(int, int)>()).Add((b, order));
-                known[code] = order++;
-            }
+            var codes = blocks.Reinterpret<ulong>(1);
+            int parts = size / 8;
+            (ulong, ulong) Block(int b) => (codes[b * parts], codes[b * parts + parts - 1]);
+            var unread = Enumerable.Range(0, keep.Length).Where(b => !keep[b]).ToList();
+            if (unread.Count == 0) return;
+            var fill = unread.GroupBy(Block).OrderByDescending(g => g.Count()).First().Key; // The first of equals: groups keep their order.
+            foreach (int b in unread) (codes[b * parts], codes[b * parts + parts - 1]) = fill;
         }
     }
 }

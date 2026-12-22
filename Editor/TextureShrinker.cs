@@ -100,6 +100,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 if (!copy) return null;
             }
             CacheUsage.MarkUsed(output);
+            SourceTexels.Derive(copy, source, levels => levels.Skip(source.mipmapCount - copy.mipmapCount).ToArray());
             return copy;
         }
 

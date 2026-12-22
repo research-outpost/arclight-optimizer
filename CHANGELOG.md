@@ -2,6 +2,13 @@
 
 What changed in each version, in plain words. Commits have the technical detail.
 
+## 1.9.1 (2026-12-22)
+- Compact Textures makes downloads clearly smaller than before. Fine patterns can shift a little more, so check skin and fabric up close again.
+- Trim Mesh Precision also covers bone weights and vertex colours, so meshes download smaller.
+- Repack Textures frees more texture memory, and no longer makes some avatars a larger download.
+- The first build with Compact Textures on takes a little longer. Later builds are as fast as before.
+- Not tested: inside VRChat, and Quest.
+
 ## 1.9.0 (2026-12-22)
 - New option Shrink Smooth Textures (PC only, off by default): halves textures that look almost the same at half the size.
 - New option Repack Textures (PC only, off by default): makes half-empty textures smaller by moving their used parts closer together.
