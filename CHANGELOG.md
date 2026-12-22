@@ -2,6 +2,18 @@
 
 What changed in each version, in plain words. Commits have the technical detail.
 
+## 1.8.0 (2026-12-22)
+- New option Trim Mesh Precision (PC only, off by default): meshes and blend shapes download smaller, with no vertex moved more than about 0.003 mm.
+- New option Compact Textures (PC only, off by default): textures download smaller at the same size, format and texture memory. Colours shift by a few levels of 255 at most.
+- Menu icons with their own PC or Android import settings no longer shrink to 32 px. Icons already affected are fixed on the next build.
+- MMD Support now also keeps the first three FX layers in place, so MMD worlds don't switch off extra toggles.
+- Menu icons that a material also uses, or that the menu has several copies of, are no longer uploaded twice.
+- With Texture Size Cap on, a menu icon no longer shows a texture with its unused areas blanked out.
+- Texture Size Cap and Menu Icon Cap still apply when a texture's size can't be estimated, and textures checked during such a failure are checked again later.
+- Reports count the space saved by textures cleared from materials.
+- If a step fails during a build, the report names it.
+- Not tested by hand: MMD worlds and Quest.
+
 ## 1.7.8 (2026-11-27)
 - First builds are faster, up to about twice as fast on locked Poiyomi and lilToon avatars. Later builds were already fast.
 - Poiyomi 11 materials with outlines off, or without a curvature bake, get their textures optimized again.

@@ -16,8 +16,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
     // Eligibility (all checked; anything else keeps the source):
     //  - a main-asset Texture2D with a TextureImporter, Read/Write on, in a format the optimizer reads (PNG, PSD, TGA...);
     //  - every holder on the avatar is a material slot the substitution rewrites: no excluded renderer (Arclight Exclude),
-    //    no particle/trail/line renderer, no other component or asset it references (menus, controllers, particle shapes),
-    //    and no animated material or texture swap. Otherwise the readable original would ship next to the copy;
+    //    no particle/trail/line renderer, no other component or asset it references (controllers, particle shapes), and no
+    //    animated material or texture swap. Otherwise the readable original would ship next to the copy. The expressions
+    //    menu may hold it: MenuIconMerger runs later and points the icon at the copy;
     //  - the animation could be inspected, and the avatar carries no Udon program or d4rk Fighting Actions (the same
     //    fail-closed stand-down as every "nothing reads this" pass);
     //  - the copy's file hash equals the source's, its importer settings equal the source's apart from Read/Write, and
@@ -105,7 +106,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 {
                     var iterator = serialized.GetIterator();
                     while (iterator.Next(true))
-                        if (iterator.propertyType == SerializedPropertyType.ObjectReference) Hold(iterator.objectReferenceValue);
+                        if (iterator.propertyType == SerializedPropertyType.ObjectReference && iterator.propertyPath != "expressionsMenu") Hold(iterator.objectReferenceValue);
                 }
             }
             foreach (var state in animation.Renderers.Values)

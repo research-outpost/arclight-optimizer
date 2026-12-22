@@ -21,6 +21,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         internal static void Step(string name) => Current?.Start(name);
 
+        // The step running now, for an error to name; null outside a timed build.
+        internal static string Running => Current?.running;
+
         private void Start(string name)
         {
             double now = watch.Elapsed.TotalSeconds;

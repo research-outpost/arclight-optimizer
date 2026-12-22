@@ -37,8 +37,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer
         public string retainedReason;
         // Whether the compressed size could be estimated when this was recorded. A "no pixel changes" found without it (Play Mode,
         // or a record older than this field) may have missed a smaller format alone, so an upload that can estimate checks it again.
-        // True when estimating was possible for this texture but its measurement failed: the entry is then kept even where an
-        // estimate is generally possible, so a permanently unmeasurable texture does not re-run the whole analysis every build.
+        // True when it was recorded where estimates were possible. Without a measurement that means the estimate failed: the
+        // entry is then kept until its source can be measured, so a lasting failure does not re-run every analysis every build.
         public bool estimateAttempted;
         public bool estimated;
     }

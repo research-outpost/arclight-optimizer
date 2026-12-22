@@ -49,7 +49,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return names;
         }
 
-        internal sealed class Result { public int Materials, Textures, Keywords, Values; }
+        internal sealed class Result { public int Materials, Textures, Keywords, Values; public readonly HashSet<Texture> Cleared = new HashSet<Texture>(); }
 
         internal static Result Run(AvatarAnalysis analysis, Action<Object, Object> register, AnimationRewriter rewriter)
         {
@@ -110,7 +110,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 {
                     var textures = serialized.FindProperty("m_SavedProperties.m_TexEnvs");
                     for (int i = textures.arraySize - 1; i >= 0; i--)
-                        if (stale.Contains(textures.GetArrayElementAtIndex(i).FindPropertyRelative("first").stringValue)) textures.DeleteArrayElementAtIndex(i);
+                    {
+                        var entry = textures.GetArrayElementAtIndex(i);
+                        if (!stale.Contains(entry.FindPropertyRelative("first").stringValue)) continue;
+                        if (entry.FindPropertyRelative("second.m_Texture").objectReferenceValue is Texture cleared) result.Cleared.Add(cleared);
+                        textures.DeleteArrayElementAtIndex(i);
+                    }
                     foreach (string list in ValueLists) RemoveEntries(serialized.FindProperty(list), values);
                     if (keywords > 0) serialized.FindProperty("m_InvalidKeywords")?.ClearArray();
                     serialized.ApplyModifiedPropertiesWithoutUndo();
@@ -134,6 +139,19 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
             rewriter?.RewriteValues(value => value is Material m && replacements.TryGetValue(m, out var copy) ? copy : null);
             return result;
+        }
+
+        // The cleared textures nothing on the avatar references any more (no material it draws or an animation swaps in, no
+        // menu icon or other component): they leave the bundle. One still referenced anywhere ships anyway and is left out,
+        // and later passes only replace references that exist, so the figure does not count what they save again.
+        internal static List<Texture> Dropped(GameObject root, AvatarAnalysis analysis, IEnumerable<Texture> cleared)
+        {
+            var renderers = root.GetComponentsInChildren<Renderer>(true);
+            var roots = new List<Object> { root };
+            roots.AddRange(renderers.SelectMany(r => r.sharedMaterials.Concat(analysis.SwappedMaterials(r))).Where(m => m));
+            roots.AddRange(analysis.AnimatedObjectValues);
+            var still = new HashSet<Object>(EditorUtility.CollectDependencies(roots.Distinct().ToArray()));
+            return cleared.Where(t => t && !still.Contains(t)).ToList();
         }
 
         private static readonly string[] ValueLists = { "m_SavedProperties.m_Floats", "m_SavedProperties.m_Colors", "m_SavedProperties.m_Ints" };

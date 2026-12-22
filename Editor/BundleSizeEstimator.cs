@@ -61,9 +61,27 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         internal static KeepAlive KeepObjectsAlive() => new KeepAlive(WillBuild);
 
         // A failed estimate (manifest missing, zero bytes, exception) is systemic, not per-texture: after the first
-        // failure for a build target, stop paying a throwaway bundle build for every later texture. Retried when
-        // the target changes; a successful target is never poisoned, and the memo below still records successes.
+        // failure for a build target, stop paying a throwaway bundle build for every later texture. Retried on the next
+        // avatar build and when the target changes; the memo below still records successes.
         private static BuildTarget? failedTarget;
+        private static bool retryFailed; // See ShouldRetry.
+
+        internal static void BeginBuild() { failedTarget = null; retryFailed = false; }
+
+        // Whether to make a texture's result again that was recorded without an estimate. One recorded where none was
+        // possible (Play Mode) is made again wherever one is. One whose estimate was tried and failed is made again once its
+        // source can be measured. While that still fails, it costs one throwaway build per avatar build: the first failure
+        // ends these retries, and it does not stop the estimates of other textures.
+        internal static bool ShouldRetry(Texture source, bool attempted)
+        {
+            if (!CanEstimate || failedTarget == EditorUserBuildSettings.activeBuildTarget) return false;
+            if (!attempted) return true;
+            if (retryFailed) return false;
+            if (TryMeasure(AssetDatabase.GetAssetPath(source), out _)) return true;
+            failedTarget = null;
+            retryFailed = true;
+            return false;
+        }
 
         // False when no estimate could be made (Play Mode, a failed build); callers fall back to the PNG file size.
         internal static bool TryMeasure(string assetPath, out long bytes)

@@ -28,7 +28,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         internal const string LayerPrefix = "d4rkAvatarOptimizer";
 
         // Returns the name of the layer d4rk's tree joined, or null. isOwned: whether an asset is a build copy.
-        internal static string Run(AnimatorController controller, IEnumerable<RuntimeAnimatorController> all, Func<Object, bool> isOwned)
+        // firstFree: the lowest layer the tree may join (AnimatorLayerMerger.MmdLayers with MMD Support on, else 1).
+        internal static string Run(AnimatorController controller, IEnumerable<RuntimeAnimatorController> all, Func<Object, bool> isOwned, int firstFree = 1)
         {
             var layers = controller.layers;
             int top = layers.Length - 1;
@@ -41,7 +42,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             var properties = Bindings(source);
             // An avatar mask filters only Transform and humanoid curves, so a masked layer can take d4rk's tree when it has none.
             bool maskable = properties.All(p => p.type != typeof(Transform) && p.type != typeof(Animator));
-            for (int i = top - 1; i >= 1; i--)
+            for (int i = top - 1; i >= firstFree; i--)
             {
                 var target = Tree(layers[i], masked: maskable);
                 if (target != null && !controlled.Contains(i) && isOwned(target) && !Bindings(target).Overlaps(properties))

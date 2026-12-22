@@ -21,14 +21,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         public bool OnPreprocessAvatar(GameObject avatarGameObject)
         {
             bool merge = MergeRequests.Take(avatarGameObject), reduce = KeyReductionRequests.Take(avatarGameObject), streams = StreamRequests.Take(avatarGameObject);
+            bool keepMmdLayers = MmdLayerRequests.Take(avatarGameObject), trim = MeshPrecisionRequests.Take(avatarGameObject);
             if (!merge && !reduce && !streams) return true;
             var late = new System.Collections.Generic.List<string>();
             void Note(string line) { Debug.Log("Arclight Optimizer: " + line + " (" + avatarGameObject.name + ")"); late.Add(line); }
             try
             {
                 var bindings = VRChatPlatformAnimatorBindings.Instance;
-                var controllers = bindings.GetInnateControllers(avatarGameObject).Select(entry => entry.Item2)
-                    .Where(controller => controller).ToArray();
+                var innate = bindings.GetInnateControllers(avatarGameObject).Where(entry => entry.Item2).ToList();
+                var controllers = innate.Select(entry => entry.Item2).ToArray();
+                var mmdController = keepMmdLayers ? innate.Where(entry => entry.Item1.ToString() == "FX").Select(entry => entry.Item2).OfType<AnimatorController>().FirstOrDefault() : null;
                 System.Func<Motion, bool> special = motion => bindings.IsSpecialMotion(motion);
                 var owned = controllers.OfType<AnimatorController>().Where(BuildOwnership.IsBuildOwned).ToArray();
                 if (merge)
@@ -37,7 +39,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     int materials = DuplicateMaterialMerger.Merge(avatarGameObject, controllers, special, BuildOwnership.IsBuildOwned);
                     // d4rk's merged-toggle layer joins a lower Direct-tree layer when that is exact (see D4rkLayerFold).
                     foreach (var controller in owned)
-                        if (D4rkLayerFold.Run(controller, controllers, BuildOwnership.IsBuildOwned) is string into)
+                        if (D4rkLayerFold.Run(controller, controllers, BuildOwnership.IsBuildOwned, keepMmdLayers ? AnimatorLayerMerger.MmdLayers : 1) is string into)
                             Note($"Moved d4rk's merged layer into the \"{into}\" blend tree in {controller.name} (one animator layer fewer).");
                     int clips = AnimationClipDeduplicator.MergeCommitted(owned, special, BuildOwnership.IsBuildOwned);
                     if (materials + clips > 0 || owned.Length < controllers.Length)
@@ -83,11 +85,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     // Clips that differed only in those keys, curves or events are identical now.
                     if (merge && (keys > 0 || curves > 0 || events > 0) && AnimationClipDeduplicator.MergeCommitted(owned, special, BuildOwnership.IsBuildOwned) is int same && same > 0)
                         Note($"Merged {OptimizationLog.Plural(same, "animation clip")} that became identical once redundant keys, curves or events were removed.");
-                    int lateLayers = AnimatorLayerMerger.RemoveInertWeightZeroCommitted(owned, controllers.OfType<AnimatorController>());
+                    int lateLayers = AnimatorLayerMerger.RemoveInertWeightZeroCommitted(owned, controllers.OfType<AnimatorController>(), mmdController);
                     if (lateLayers > 0)
                         Note($"Removed {OptimizationLog.Plural(lateLayers, "never-raised weight-0 animator layer")} left after the build's optimizers.");
                 }
-                if (streams) foreach (string cleaned in CleanAfterD4rk(avatarGameObject, bindings)) Note(cleaned);
+                if (streams) foreach (string cleaned in CleanAfterD4rk(avatarGameObject, bindings, trim)) Note(cleaned);
                 // d4rk has finished reading and writing meshes: its final meshes and NDMF's can drop their CPU copy now. Only meshes in
                 // this build's own asset containers (never a scene-stored or source mesh), and none an excluded object could hold.
                 if (streams && !Exclusions.Any(avatarGameObject))
@@ -110,7 +112,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         // Objects d4rk merged lose their identity, so an avatar with excluded objects keeps its meshes as d4rk left them.
         // Material slots an animation swaps are not renumbered here (no rewriter for the committed clips), so those renderers keep
         // their slots.
-        private static System.Collections.Generic.List<string> CleanAfterD4rk(GameObject avatar, VRChatPlatformAnimatorBindings bindings)
+        private static System.Collections.Generic.List<string> CleanAfterD4rk(GameObject avatar, VRChatPlatformAnimatorBindings bindings, bool trim)
         {
             var notes = new System.Collections.Generic.List<string>();
             if (Exclusions.Any(avatar)) { notes.Add("Vertex streams and meshes were left as they are after d4rk's merge: the avatar has excluded objects, which d4rk's merge can hide."); return notes; }
@@ -162,6 +164,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             var deltas = BlendShapeDeltaStripper.Run(analysis, save, afterD4rk: true, eligible: owned);
             if (deltas.Frames > 0) notes.Add($"Removed normal and tangent deltas the mesh has no channel for from {OptimizationLog.Plural(deltas.Frames, "blend shape frame")} after d4rk's merge.");
             if (deltas.DroppedFrames > 0) notes.Add($"Removed {OptimizationLog.Plural(deltas.DroppedFrames, "blend shape frame")} that only repeated their neighbours' interpolation, after d4rk's merge.");
+            if (trim && MeshPrecisionTrimmer.Summary(MeshPrecisionTrimmer.Run(analysis, save, afterD4rk: true, eligible: owned)) is string trimmed && trimmed.Length > 0) notes.Add(trimmed);
             return notes;
         }
     }

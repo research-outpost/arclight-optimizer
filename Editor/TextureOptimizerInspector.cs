@@ -20,9 +20,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             EditorGUILayout.PropertyField(allowUnsupported, new GUIContent("Unsupported Shaders",
                 "Also optimizes textures on unknown shaders by guessing how they're mapped. A wrong guess can show seams; test before uploading. Known shaders are never affected."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.keepMmdShapes)), new GUIContent("MMD Support",
-                "Keep the blend shapes MMD dance worlds animate on the Body mesh, so the face still moves in those worlds. Turn off to freeze them when nothing else animates them; the face then won't move in MMD worlds."));
+                "Keep the blend shapes MMD dance worlds animate on the Body mesh, so the face still moves in those worlds, and the first three FX layers, which those worlds switch off. Turn off to optimize both; the face then won't move in MMD worlds, and some toggles may stop working there."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.unifiedBounds)), new GUIContent("Unified Bounds",
                 "Gives all skinned meshes one shared bounding box, so nothing vanishes up close and more meshes can merge. Cost: meshes may draw when just off screen. Excluded meshes and meshes on stretching, scaled or constrained bones keep their own."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.trimMeshPrecision)), new GUIContent("Trim Mesh Precision",
+                "PC only. Rounds vertex positions, normals and UVs to steps too small to see (no vertex moves more than about 0.003 mm), so meshes and blend shapes compress better."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.compressAudio)), new GUIContent("Compress Audio",
                 "Compresses uncompressed audio in the build to about a tenth of the size, with some quality loss."));
             using (new EditorGUI.DisabledScope(!serializedObject.FindProperty(nameof(AvatarTextureOptimizer.compressAudio)).boolValue))
@@ -44,6 +46,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (EditorGUI.EndChangeCheck()) menuIconCap.enumValueIndex = capIndex;
             EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.narrowOpaqueTextures)), new GUIContent("Narrow Opaque Textures",
                 "PC only. Stores high-quality (BC7) opaque colour textures as BC1, half the size. Very smooth gradients can band; check close up before uploading. Normal maps and textures with used alpha are untouched."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.compactTextures)), new GUIContent("Compact Textures",
+                "PC only. Reuses compressed blocks that look almost the same, so textures download smaller; their size, format and memory stay the same. Colours shift by a level or two of 255; check smooth skin close up before uploading. Normal maps are untouched."));
             using (new EditorGUI.DisabledScope(!serializedObject.FindProperty(nameof(AvatarTextureOptimizer.narrowOpaqueTextures)).boolValue))
                 EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(AvatarTextureOptimizer.narrowOpaqueExclude)), new GUIContent("Exclude Textures From Narrowing",
                     "Textures Narrow Opaque Textures keeps in BC7. Use it for one texture whose gradients band; the exact DXT5 to BC1 step still applies."), true);

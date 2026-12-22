@@ -110,6 +110,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             PrepareTracked(plan, folder + "/Audio/Vorbis", AudioCompressor.IsGenerated, decodeCopies: false, ownerMarker: "ArclightVorbis:");
             PrepareTracked(plan, folder + "/MenuIcons", MenuIconOptimizer.IsGenerated, decodeCopies: false, ownerMarker: MenuIconOptimizer.Marker);
             PrepareTracked(plan, folder + "/Capped", path => CappedCopy.IsGenerated(path, CappedCopy.Marker), decodeCopies: false, ownerMarker: CappedCopy.Marker);
+            PrepareTracked(plan, folder + "/Compact", TextureCompactor.IsGenerated, decodeCopies: false, ownerMarker: TextureCompactor.Marker);
             PrepareTracked(plan, folder + "/Crops", TextureCropper.IsGenerated, decodeCopies: false, ownerMarker: "ArclightCrop:");
             return plan;
         }

@@ -26,7 +26,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     // Late-hook requests travel in per-build sets mirrored into SessionState by scene-rooted path:
                     // an aborted build leaves its entries behind, so clear the sets and the mirrors before anything
                     // this build may request.
-                    MergeRequests.BeginBuild(); KeyReductionRequests.BeginBuild(); StreamRequests.BeginBuild();
+                    MergeRequests.BeginBuild(); KeyReductionRequests.BeginBuild(); StreamRequests.BeginBuild(); MmdLayerRequests.BeginBuild(); MeshPrecisionRequests.BeginBuild();
+                    BundleSizeEstimator.BeginBuild(); // A failed size estimate is tried again each build.
                     // Re-assert the callback order the late hook depends on (idempotent and cheap).
                     RivalState.EnsureOrderingBeforeLate();
                     // Play Mode never runs the SDK preprocess hook that snapshots source assets, so take the snapshot
@@ -40,9 +41,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 });
             // One sequence, in the order each pass needs: settings and the report first; then the avatar-wide passes, so
             // textures are only processed for objects and material slots that survive, and coverage is measured on the
-            // final meshes; then texture generation; then cropping of the generated textures. Arclight does not run
-            // alongside Avatar Optimizer (see AvatarOptimizerConflict). After Modular Avatar, so the analysis sees the
-            // hierarchy it leaves.
+            // final meshes; then texture generation; then cropping of the generated textures, and the menu icons, which can
+            // share a texture that ships anyway. Arclight does not run alongside Avatar Optimizer (see
+            // AvatarOptimizerConflict). After Modular Avatar, so the analysis sees the hierarchy it leaves.
             InPhase(BuildPhase.Optimizing).AfterPlugin("nadena.dev.modular-avatar")
                 .Run("Read settings and start the report", Prepare)
                 .Then.Run("Avatar-wide optimizations", AvatarWide)
@@ -89,9 +90,13 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             // The texture pass removes the component; the late optimizer hook reads these requests instead.
             if (config.enabled && config.mergeDuplicates) MergeRequests.Add(ctx.AvatarRootObject);
             if (config.enabled && config.optimizeAnimations) KeyReductionRequests.Add(ctx.AvatarRootObject);
+            if (config.enabled && config.keepMmdShapes) MmdLayerRequests.Add(ctx.AvatarRootObject);
             // When a later optimizer rewrites meshes, the stream pass waits until after its merge (see VertexStreamStripper).
             if (config.enabled && config.optimizeMeshes && rivals.StructureChanges)
                 StreamRequests.Add(ctx.AvatarRootObject);
+            state.CompactTextures = config.enabled && config.compactTextures && GeneratedTargetValidator.IsStandalone;
+            state.TrimMeshPrecision = config.enabled && config.optimizeMeshes && config.trimMeshPrecision && GeneratedTargetValidator.IsStandalone;
+            if (state.TrimMeshPrecision && rivals.StructureChanges) MeshPrecisionRequests.Add(ctx.AvatarRootObject);
             // Read by the later passes; the component itself is removed by the texture pass.
             state.MergeMeshesAndAudio = config.enabled && config.mergeDuplicates;
             state.OptimizeMeshes = config.enabled && config.optimizeMeshes;
@@ -253,7 +258,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                             .Select(e => (e.Key is Animator a && a ? a.transform : ctx.AvatarRootObject.transform, e.Value)),
                             vrcfuryPending ? null : AnimatorLayerMerger.WholeValues(ctx.AvatarRootObject), removeInert: !vrcfuryPending,
                             playables: controllers.Controllers.Where(e => e.Value != null && e.Key is Enum).GroupBy(e => e.Value).ToDictionary(g => g.Key, g => g.First().Key.ToString()),
-                            unwritten: vrcfuryPending ? null : AnimatorLayerMerger.Unwritten(ctx.AvatarRootObject));
+                            unwritten: vrcfuryPending ? null : AnimatorLayerMerger.Unwritten(ctx.AvatarRootObject),
+                            keepMmdLayers: state.KeepMmdShapes);
                         BuildTimings.Step("PhysicsCleaner");
                         // What the animators and menu read, not what they declare: a receiver's parameter that nothing tests is dead even
                         // though declared, and once the receiver goes, the parameter cleaner below removes the declaration too.
@@ -324,26 +330,6 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                             OptimizationLog.Plural(unusedParameters.Animator, "animator parameter") + " that nothing reads: " + OptimizationLog.FirstNames(unusedParameters.Names, 20) + ".";
                         Announce(ctx, state, summary);
                     }
-                    BuildTimings.Step("MenuIconMerger");
-                    var icons = vrcfuryPending ? new MenuIconMerger.Result() : MenuIconMerger.Run(ctx.AvatarRootObject, state.MenuIconMaxSize);
-                    if (icons.Total > 0)
-                    {
-                        // Say which of the three things actually happened to the menu's icons.
-                        var parts = new System.Collections.Generic.List<string>();
-                        if (icons.Merged > 0) parts.Add(icons.Merged + " merged onto an identical icon or texture");
-                        if (icons.Capped > 0) parts.Add(icons.Capped + " capped at " + state.MenuIconMaxSize + " px");
-                        if (icons.Optimized - icons.Capped > 0)
-                            parts.Add((icons.Optimized - icons.Capped) + " optimized without resizing (lighter format)");
-                        string summary = "Pointed the expressions menu at " + OptimizationLog.Plural(icons.Total, "build copy", "build copies") + ": " + string.Join("; ", parts) + ".";
-                        Announce(ctx, state, summary);
-                    }
-                    // The icon copies are the only part of that pass with a byte figure; the animator line below can
-                    // only count them. Report it with the measured savings so the pass that takes the longest shows
-                    // what it earned, and say how many copies had no estimate.
-                    if (icons.BeforeBytes > icons.AfterBytes)
-                        state.Report?.AddSavings("Menu icons", icons.BeforeBytes - icons.AfterBytes,
-                            OptimizationLog.Plural(icons.Optimized - icons.Unmeasured, "icon build copy measured", "icon build copies measured"),
-                            icons.Unmeasured);
                     BuildTimings.Step("CookieMerger");
                     int cookies = vrcfuryPending ? 0 : CookieMerger.Run(ctx.AvatarRootObject);
                     if (cookies > 0)
@@ -355,12 +341,27 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     state.Report?.AddSavings(OptimizationLog.AnimatorCategory, 0,
                         OptimizationLog.Count(layerMerge.Merged, "layer folded", "layers folded") + OptimizationLog.Count(layerMerge.Inert, "inert layer removed or emptied", "inert layers removed or emptied") +
                         OptimizationLog.Count(unusedParameters.Animator, "unread parameter removed", "unread parameters removed") + OptimizationLog.Count(deadDrivers, "dead driver write removed", "dead driver writes removed") +
-                        OptimizationLog.Count(physics.Parameters, "PhysBone parameter cleared", "PhysBone parameters cleared") +                        OptimizationLog.Count(icons.Merged + icons.Optimized, "menu icon copy pointed at", "menu icon copies pointed at"));
+                        OptimizationLog.Count(physics.Parameters, "PhysBone parameter cleared", "PhysBone parameters cleared"));
                     BuildTimings.Step("StaleTextureCleaner");
                     var stale = StaleTextureCleaner.Run(analysis, ReplacementRegistry.Register, AnimationRewriter.For(ctx));
                     if (stale.Materials > 0)
                     {
                         analysis = AvatarAnalysis.Build(ctx); // Material swaps now name the cleaned copies.
+                        // A cleared texture nothing else uses is left out of the bundle: its whole compressed size is saved.
+                        long dropped = 0;
+                        int droppedCount = 0, unmeasured = 0;
+                        foreach (var texture in StaleTextureCleaner.Dropped(ctx.AvatarRootObject, analysis, stale.Cleared))
+                        {
+                            // Unity's built-in textures ship with the player, not in the bundle.
+                            string path = AssetDatabase.GetAssetPath(texture);
+                            if (path.StartsWith("Resources/", StringComparison.Ordinal) || path.StartsWith("Library/", StringComparison.Ordinal)) continue;
+                            droppedCount++;
+                            // A texture inside another asset (an FBX) would measure as that whole file.
+                            if (AssetDatabase.IsMainAsset(texture) && BundleSizeEstimator.TryMeasure(path, out long bytes)) dropped += bytes;
+                            else unmeasured++;
+                        }
+                        if (droppedCount > 0)
+                            state.Report?.AddSavings("Cleared textures", dropped, OptimizationLog.Plural(droppedCount, "texture") + " no longer uploaded", unmeasured);
                         string summary = "Cleared " + OptimizationLog.Plural(stale.Textures, "texture") + ", " + OptimizationLog.Plural(stale.Values, "value") + " and " + OptimizationLog.Plural(stale.Keywords, "keyword") + " left on " + OptimizationLog.Plural(stale.Materials, "material") +
                             " that the shader never reads (left from earlier shaders, in switched-off lilToon features, or on materials whose shader is missing); they would otherwise be uploaded.";
                         Announce(ctx, state, summary);
@@ -576,7 +577,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             {
                 // Optimization only: never fail the build. Every pass after the failing one is skipped, so say so.
                 Debug.LogException(e);
-                string failed = "Avatar-wide optimization stopped part-way (" + e.GetType().Name + ": " + e.Message +
+                string step = BuildTimings.Running;
+                string failed = "Avatar-wide optimization stopped part-way" + (step != null ? " in " + step : "") + " (" + e.GetType().Name + ": " + e.Message +
                     "); the passes after it were skipped. The Console has the details.";
                 BuildWarnings.Report(ctx.AvatarRootObject, "Avatar-wide optimization stopped part-way", failed, "Please report this with the Console's exception. The avatar still builds; it is just optimized less.");
                 state.Report?.Add(null, failed);
@@ -610,8 +612,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             try
             {
                 CropTextures(ctx);
+                MenuIcons(ctx);
                 // Last, so the crop cuts full-resolution pixels and can bring a texture under the cap by itself.
                 CapTextures(ctx);
+                CompactTextures(ctx);
+                TrimMeshes(ctx);
                 BuildTimings.Step("MeshReadWrite");
                 // Like every other pass: not when Arclight is off, removed, or declined (Avatar Optimizer, Play Mode without scene reload).
                 int unreadable = ctx.GetState<SubstitutionState>().Enabled
@@ -647,6 +652,40 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
 
+        // Menu icons, once the material textures are final (see MenuIconMerger), and before the size cap, which moves a menu
+        // control along with the texture it names.
+        private static void MenuIcons(BuildContext ctx)
+        {
+            var state = ctx.GetState<SubstitutionState>();
+            if (!state.OptimizeMeshes || state.VrcfuryPending) return;
+            BuildTimings.Step("MenuIconMerger");
+            MenuIconMerger.Result icons;
+            try { icons = MenuIconMerger.Run(ctx.AvatarRootObject, AvatarAnalysis.Build(ctx), state.MenuIconMaxSize); }
+            catch (Exception e)
+            {
+                Debug.LogException(e);
+                state.Report?.Add(null, "Menu icon optimization stopped (" + e.GetType().Name + "); the menu kept its icons.");
+                return;
+            }
+            if (icons.Total > 0)
+            {
+                // Say which of the three things actually happened to the menu's icons.
+                var parts = new System.Collections.Generic.List<string>();
+                if (icons.Merged > 0) parts.Add(icons.Merged + " merged onto an identical icon or texture");
+                if (icons.Capped > 0) parts.Add(icons.Capped + " capped at " + state.MenuIconMaxSize + " px");
+                if (icons.Optimized - icons.Capped > 0)
+                    parts.Add((icons.Optimized - icons.Capped) + " optimized without resizing (lighter format)");
+                string summary = "Pointed the expressions menu at " + OptimizationLog.Plural(icons.Total, "build copy", "build copies") + ": " + string.Join("; ", parts) + ".";
+                Announce(ctx, state, summary);
+            }
+            // The icon copies are the only part of that pass with a byte figure: report it with the measured savings, and
+            // say how many copies had no estimate.
+            if (icons.BeforeBytes > icons.AfterBytes)
+                state.Report?.AddSavings("Menu icons", icons.BeforeBytes - icons.AfterBytes,
+                    OptimizationLog.Plural(icons.Optimized - icons.Unmeasured, "icon build copy measured", "icon build copies measured"),
+                    icons.Unmeasured);
+        }
+
         // The opt-in texture size cap: every texture the build's materials use, after generation and cropping.
         private static void CapTextures(BuildContext ctx)
         {
@@ -654,7 +693,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (!state.Enabled || state.TextureSizeCap <= 0 || state.VrcfuryPending) return;
             BuildTimings.Step("TextureSizeCap");
             TextureSizeCapPass.Result result;
-            try { result = TextureSizeCapPass.Run(ctx.AvatarRootObject, AvatarAnalysis.Build(ctx), state.TextureSizeCap, ReplacementRegistry.Register, state.FinalTextures, state.TextureSizeCapExcluded); }
+            try { result = TextureSizeCapPass.Run(ctx.AvatarRootObject, AvatarAnalysis.Build(ctx), state.TextureSizeCap, ReplacementRegistry.Register, state.TextureSizeCapExcluded); }
             catch (Exception e)
             {
                 Debug.LogException(e);
@@ -667,6 +706,49 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 (result.MenuIcons > 0 ? ", " + OptimizationLog.Plural(result.MenuIcons, "menu icon") : "") + " repointed).";
             state.Report?.AddSavings("Textures", result.Bytes, TextureCapLabel(result.Textures, state.TextureSizeCap), result.Unmeasured);
             Announce(ctx, state, summary);
+        }
+
+        // After the size cap, on the textures that ship. A failure or a cancel leaves every texture as it was.
+        private static void CompactTextures(BuildContext ctx)
+        {
+            var state = ctx.GetState<SubstitutionState>();
+            if (!state.CompactTextures || state.VrcfuryPending) return;
+            BuildTimings.Step("TextureCompactor");
+            TextureCompactor.Result result;
+            try
+            {
+                var analysis = AvatarAnalysis.Build(ctx);
+                var inventory = AnimationSnapshot.Analyze(ctx.AvatarRootObject, null, null); // Before the virtual context, as in CropTextures.
+                ScanResult scan;
+                try { scan = TextureUsageScanner.Scan(ctx.AvatarRootObject, ctx.ActivateExtensionContext<VirtualControllerContext>(), inventory); }
+                finally { ControllerCommit.Preserving(ctx.AvatarRootObject, () => ctx.DeactivateExtensionContext<VirtualControllerContext>()); }
+                using (var progress = new OptimizationProgress())
+                {
+                    progress.Overall("Compacting textures", .95f);
+                    result = TextureCompactor.Run(ctx.AvatarRootObject, scan, analysis, ReplacementRegistry.Register, progress);
+                }
+            }
+            catch (OperationCanceledException) { state.Report?.Add(null, "Compacting textures was cancelled; they keep their full download size."); return; }
+            catch (Exception e)
+            {
+                Debug.LogException(e);
+                state.Report?.Add(null, "Compacting textures stopped (" + e.GetType().Name + "); they keep their full download size.");
+                return;
+            }
+            if (result.Textures == 0) return;
+            state.Report?.AddSavings("Compacted textures", result.Bytes, OptimizationLog.Plural(result.Textures, "texture"), result.Unmeasured);
+            Announce(ctx, state, "Compacted " + OptimizationLog.Plural(result.Textures, "texture") + " (" + OptimizationLog.Plural(result.Materials, "material") + " repointed).");
+        }
+
+        // After every pass that reads UVs or vertices, and before Read/Write goes off. With a later mesh optimizer this waits for
+        // its merge instead (PostOptimizerMerge).
+        private static void TrimMeshes(BuildContext ctx)
+        {
+            var state = ctx.GetState<SubstitutionState>();
+            if (!state.TrimMeshPrecision || state.VrcfuryPending) return;
+            BuildTimings.Step("MeshPrecisionTrimmer");
+            string summary = MeshPrecisionTrimmer.Summary(MeshPrecisionTrimmer.Run(AvatarAnalysis.Build(ctx), ReplacementRegistry.Register));
+            if (summary.Length > 0) Announce(ctx, state, summary);
         }
 
         // A pass's one-line result: to the Console (with the avatar's name) and into the build report.
@@ -785,6 +867,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         // Opt-in Vorbis re-encode of uncompressed clips (see AudioCompressor).
         internal bool CompressAudio;
         internal float AudioQuality = .7f;
+        // Opt-in reuse of near-identical compressed blocks (see TextureCompactor); PC only.
+        internal bool CompactTextures;
+        // Opt-in rounding of vertex data (see MeshPrecisionTrimmer); PC only.
+        internal bool TrimMeshPrecision;
         // Set before Avatar Optimizer runs when the avatar carries it; then no Arclight pass acts.
         internal bool AvatarOptimizerConflict;
         // The component was present and enabled, and Prepare let the build go ahead.
@@ -792,15 +878,13 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         // VRCFury has not built the avatar yet, so its animation is incomplete (see Prepare).
         internal bool VrcfuryPending;
-        // The component's MMD Support setting: keep the shapes MMD dance worlds animate.
+        // The component's MMD Support setting: keep the shapes MMD dance worlds animate and the FX layers they switch off.
         internal bool KeepMmdShapes = true;
         internal bool UnifiedBounds;
         // Non-asset meshes the avatar had before any pass ran; they belong to the user's scene (see MeshReadWrite.Record).
         internal HashSet<Mesh> SourceMeshes;
         public int AppliedTextures;
         public readonly HashSet<Texture> MergedDuplicates = new HashSet<Texture>();
-        // The texture pass's source -> final map, for passes that must follow a reference through a replacement.
-        internal Dictionary<Texture, Texture> FinalTextures;
         // Kept readable sources and their Read/Write-off copies (ReadableTextureCopies); ReadableDropped holds those applied.
         internal Dictionary<Texture, Texture> ReadableDrops;
         internal readonly HashSet<Texture> ReadableDropped = new HashSet<Texture>();
@@ -945,7 +1029,6 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                             replacements.Add(group.Source, copy);
                             readableDropped.Add(group.Source);
                         }
-                state.FinalTextures = replacements;
                 foreach (var pair in scan.Duplicates)
                 {
                     if (IsUnsafeStandaloneSwap(scan.Groups.First(g => g.Source == pair.Value), scan.Animation))

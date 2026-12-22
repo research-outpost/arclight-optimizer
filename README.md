@@ -50,8 +50,10 @@ Settings are explained under **Optional settings** below. **Exclude Objects** li
 Each of these trades some quality for size, so it's off until you choose it. Check the built avatar before uploading.
 
 - **Unsupported Shaders**: also optimizes textures on shaders Arclight doesn't recognize, by guessing how they're mapped. A wrong guess can show seams.
-- **MMD Support** (on by default): keeps the blend shapes MMD dance worlds use. Turn it off to let Arclight bake them; the face then won't move in those worlds.
+- **MMD Support** (on by default): keeps the blend shapes MMD dance worlds use and the first three FX layers, which those worlds switch off. Turn it off to let Arclight optimize both; the face then won't move in those worlds, and some toggles may stop working there.
 - **Unified Bounds**: gives every skinned mesh one shared bounding box, so nothing vanishes up close and more meshes can merge. Meshes may draw when just off screen.
+- **Trim Mesh Precision** (PC only): rounds vertex positions, normals and UVs to steps too small to see, so meshes and blend shapes compress better. No vertex moves more than about 0.003 mm.
+- **Compact Textures** (PC only): reuses compressed blocks that look almost the same, so textures download smaller. Size, format and texture memory stay the same. Colours shift by at most about 5 levels of 255, and 99.9% of texels by 3 or fewer; check smooth skin close up. Normal maps are never changed.
 - **Compress Audio**: re-encodes uncompressed clips as Vorbis at the chosen **Audio Quality**, about a tenth of the size, with some quality loss.
 - **Texture Size Cap** (PC only): shrinks textures above 1024, 2048 or 4096 px in the build, so they look softer when displayed large. Textures also used by particles, trails, lines, excluded objects or animation-swapped materials keep full size, and **Exclude Textures From Cap** names single textures to keep at full size while the rest are capped.
 - **Menu Icon Cap**: shrinks menu icons above 64, 128 or 256 px, so they look slightly softer when the menu is displayed large.

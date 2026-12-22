@@ -177,7 +177,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                                     AssetDatabase.GetAssetPath(mapping.replacement).StartsWith(folder + "/", StringComparison.Ordinal) &&
                                     // A replacement made without a size estimate (Play Mode) passed only the PNG-size check, which does not prove the
                                     // bundle shrinks; where an estimate can be made now (a build), it is made again and the size gate applies.
-                                    !(mapping.compressedSourceBytes == 0 && BundleSizeEstimator.CanEstimate && !mapping.estimateAttempted))
+                                    !(mapping.compressedSourceBytes == 0 && BundleSizeEstimator.ShouldRetry(group.Source, mapping.estimateAttempted)))
                                 {
                                     result.CacheLookup = true;
                                     result.CacheValidation = true;
@@ -223,7 +223,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                                 }
                                 var unchanged = cache.unchangedTextures.FirstOrDefault(m => m.sourceId == id && m.recipeHash == recipe);
                                 // "No pixel changes" found without an estimate is checked again where one exists: the format alone may shrink.
-                                if (unchanged != null && !(string.IsNullOrEmpty(unchanged.retainedReason) && !unchanged.estimated && BundleSizeEstimator.CanEstimate && !unchanged.estimateAttempted))
+                                if (unchanged != null && !(string.IsNullOrEmpty(unchanged.retainedReason) && !unchanged.estimated && BundleSizeEstimator.ShouldRetry(group.Source, unchanged.estimateAttempted)))
                                 {
                                     result.CacheLookup = true;
                                     MarkUsed(cache, ref unchanged.lastUsedDay);
@@ -243,7 +243,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                                 if (unchanged != null) { cache.unchangedTextures.Remove(unchanged); EditorUtility.SetDirty(cache); } // Checked again below.
                                 var nonBeneficial = TextureFileSizePolicy.Find(cache, id, recipe);
                                 // A "no saving" found by PNG size alone (Play Mode) is checked again where the compressed size can be estimated.
-                                if (nonBeneficial != null && !(!nonBeneficial.compressedEstimate && BundleSizeEstimator.CanEstimate && !nonBeneficial.estimateAttempted))
+                                if (nonBeneficial != null && !(!nonBeneficial.compressedEstimate && BundleSizeEstimator.ShouldRetry(group.Source, nonBeneficial.estimateAttempted)))
                                 {
                                     result.CacheLookup = true;
                                     MarkUsed(cache, ref nonBeneficial.lastUsedDay);

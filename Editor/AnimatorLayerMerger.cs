@@ -10,12 +10,22 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
+    // Avatars built with MMD Support on, for the late hook's layer passes (the component is gone by then).
+    internal static class MmdLayerRequests
+    {
+        private static readonly LateBuildRequests Requested = new LateBuildRequests("mmd-layers");
+        internal static void BeginBuild() => Requested.BeginBuild();
+        internal static void Add(GameObject avatar) => Requested.Add(avatar);
+        internal static bool Take(GameObject avatar) => Requested.Take(avatar);
+    }
+
     // Fewer animator layers with the same animated values. A layer that is nothing but one always-playing state is
     // folded into a shared Direct blend tree layer (each such layer becomes a child weighted by a parameter that is
     // always 1), then emptied layers are removed. A layer qualifies only when the result cannot differ:
     //  - weight 1 in Override mode, no avatar mask, no IK pass, not synced to or from another layer, and no layer
     //    control behaviour anywhere names its index (so its weight never changes);
-    //  - not the base layer (which always plays at weight 1 in Override mode);
+    //  - not the base layer (which always plays at weight 1 in Override mode), nor with MMD Support on one of the first
+    //    three FX layers (see MmdLayers);
     //  - a single default state, Write Defaults on, no transitions, behaviours, child state machines, time parameter
     //    or mirroring (a motion-time state whose time provably stays 0 is first given its frozen pose; FreezeMotionTime);
     //  - every clip under it holds each float value constant and has no object curves (so playback time and speed
@@ -46,7 +56,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
     // keeps SyncedLayerIndex as a virtual layer index and maps it to the new position at commit, so removing other layers keeps
     // the pairing. A synced layer whose source cannot be found leaves its whole controller alone.
     // Before folding, layers that can do nothing are removed (or emptied) the same way: no behaviours, no animated
-    // animator parameters, not the base layer, not named by a layer control, and either
+    // animator parameters, not one of the layers kept in place above, not named by a layer control, and either
     //  - every curve names an object or component the avatar does not have, or
     //  - weight 0, animating only activeness, enabled flags and material properties, none of which another layer also
     //    animates (a weight-0 layer still binds its properties, which with Write Defaults rewrites their defaults every
@@ -54,6 +64,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
     //    move, blend shapes VRChat drives and audio a behaviour plays, so such layers stay).
     internal static class AnimatorLayerMerger
     {
+        // MMD dance worlds switch off the first FX layers by position. With MMD Support on, this many keep their place and
+        // are never folded, hosted on, emptied or removed: a layer that moved into one of these positions would be switched
+        // off there too, and a merged layer would take every toggle in it along.
+        internal const int MmdLayers = 3;
+
         // The always-1 weight parameter of this build's merged layers: "Arclight/AlwaysOne", with a number added when the avatar
         // already names that anywhere (a parameter, a blend tree, a state, a behaviour, an animated Animator property, an expression parameter), so nothing else can
         // write it and no authored tree can pass for a merged one (AnimationAnalysis.FoldedLayers). Null until Run picks it.
@@ -106,9 +121,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         // playables: each VRChat playable layer's controller and its playable name (FX, Action...), so layer controls from other
         // playables can be renumbered when a layer below them goes; null keeps the layers below them (emptied instead).
         // unwritten: whether nothing outside the animators writes a parameter (see Unwritten); null freezes no motion-time state.
+        // keepMmdLayers: keep the first FX layers in place (see MmdLayers); needs playables to know the FX controller.
         internal static Result Run(IEnumerable<(Transform Owner, VirtualAnimatorController Controller)> controllers,
             Func<string, AnimatorControllerParameterType, bool> wholeValues = null, bool removeInert = true,
-            IReadOnlyDictionary<VirtualAnimatorController, string> playables = null, Func<string, bool> unwritten = null)
+            IReadOnlyDictionary<VirtualAnimatorController, string> playables = null, Func<string, bool> unwritten = null,
+            bool keepMmdLayers = false)
         {
             var result = new Result();
             var owned = controllers.Where(c => c.Controller != null).ToList();
@@ -217,7 +234,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     synced.Add(source);
                 }
                 if (synced == null) continue;
-                var inert = layers.Where((l, i) => removeInert && i > 0 && !synced.Contains(l) && !Controlled(l, i) && Inert(l, owner, allBindings.Where(o => o.Layer != l).SelectMany(o => o.Bindings), owned.All(o => o.Owner == owner))).ToList();
+                // The lowest position a layer can be folded or removed from.
+                int firstFree = keepMmdLayers && playables != null && playables.TryGetValue(controller, out string playedAs) && playedAs == "FX" ? MmdLayers : 1;
+                var inert = layers.Where((l, i) => removeInert && i >= firstFree && !synced.Contains(l) && !Controlled(l, i) && Inert(l, owner, allBindings.Where(o => o.Layer != l).SelectMany(o => o.Bindings), owned.All(o => o.Owner == owner))).ToList();
                 if (inert.Count > 0)
                 {
                     result.Inert += inert.Count;
@@ -276,8 +295,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         var motion = Mergeable(layer);
                         string parameter = null;
                         if (motion == null && retypable.Count > 0) motion = Toggle(layer, controller, retypable, owner, out parameter);
-                        if (motion == null) { string why = WhyNotFolded(layer, retypable); if (!result.WhyNot.TryGetValue(why, out var named)) result.WhyNot[why] = named = new List<string>(); named.Add(layer.Name); }
-                        if (motion != null)
+                        string why = motion == null ? WhyNotFolded(layer, retypable) : i < firstFree ? "MMD Support keeps the first three FX layers as they are" : null;
+                        if (why != null) { if (!result.WhyNot.TryGetValue(why, out var named)) result.WhyNot[why] = named = new List<string>(); named.Add(layer.Name); }
+                        else
                         {
                             int g = groups.FindIndex(x => !bindings.Overlaps(x.Blocked));
                             if (g < 0) { groups.Add((new List<(VirtualLayer, VirtualMotion, string)>(), new HashSet<EditorCurveBinding>())); g = groups.Count - 1; }
@@ -695,8 +715,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         // Late stage (committed controllers after d4rk/VRCFury): removes a never-raised weight-0 layer whose states all
         // have Write Defaults off and carry no behaviour. Conservative: one Layer Control in any controller the avatar
         // carries (an owned one or a source asset), or any synced layer in the controller, skips the whole removal so
-        // it cannot renumber a layer a control names or a copy.
-        internal static int RemoveInertWeightZeroCommitted(IEnumerable<AnimatorController> controllers, IEnumerable<AnimatorController> everyController = null)
+        // it cannot renumber a layer a control names or a copy. mmdController: the FX controller when MMD Support is on
+        // (its first layers stay, see MmdLayers), else null.
+        internal static int RemoveInertWeightZeroCommitted(IEnumerable<AnimatorController> controllers, IEnumerable<AnimatorController> everyController = null,
+            AnimatorController mmdController = null)
         {
             var list = controllers.Where(c => c && BuildOwnership.IsBuildOwned(c)).Distinct().ToList();
             if (list.Count == 0) return 0;
@@ -718,7 +740,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 var layers = controller.layers;
                 if (layers.Any(l => l.syncedLayerIndex >= 0)) continue;
                 int here = 0;
-                for (int i = layers.Length - 1; i >= 1; i--)
+                for (int i = layers.Length - 1; i >= (controller == mmdController ? MmdLayers : 1); i--)
                 {
                     var layer = layers[i];
                     if (layer.defaultWeight != 0 || layer.stateMachine == null) continue;

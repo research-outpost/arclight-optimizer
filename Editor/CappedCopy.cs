@@ -49,14 +49,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             string output = GeneratedFiles.OutputPath(folder, GeneratedFiles.SafeName(Path.GetFileNameWithoutExtension(path)), hash, "_" + suffix + Path.GetExtension(path));
             if (output == null) return null;
             string tag = marker + hash;
+            // Without a cap a copy has its source's size. Also refuses the 32 px copies 1.7.0-1.7.8 cached for uncapped
+            // textures with a platform override, so they are made again.
+            bool RightSize(Texture2D made) => cap ? made.width <= maxSize && made.height <= maxSize
+                : made.width == source.width && made.height == source.height;
             if (File.Exists(LongPath.For(output)))
             {
                 if (!IsGenerated(output, marker)) return null;
                 var cached = (TextureImporter)AssetImporter.GetAtPath(output);
                 var reused = AssetDatabase.LoadAssetAtPath<Texture2D>(output);
                 bool expectedMips = !dropMips && importer.mipmapEnabled;
-                if (cached.userData == tag + ":" + FingerprintService.FileHash(output) && cached.mipmapEnabled == expectedMips && reused &&
-                    (effectiveMax <= 0 || reused.width <= effectiveMax && reused.height <= effectiveMax))
+                if (cached.userData == tag + ":" + FingerprintService.FileHash(output) && cached.mipmapEnabled == expectedMips && reused && RightSize(reused))
                 {
                     CacheUsage.MarkUsed(output);
                     return reused;
@@ -68,19 +71,23 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             var copy = AssetImporter.GetAtPath(output) as TextureImporter;
             if (copy == null) { AssetDatabase.DeleteAsset(output); return null; }
             TextureSafety.CopyImporter(importer, copy);
-            if (effectiveMax > 0) copy.maxTextureSize = effectiveMax;
-            foreach (string platform in new[] { "Standalone", "Android" })
+            // Without a cap every authored size stays, platform overrides included.
+            if (cap)
             {
-                var settings = copy.GetPlatformTextureSettings(platform);
-                if (!settings.overridden || settings.maxTextureSize <= effectiveMax) continue;
-                settings.maxTextureSize = Math.Max(effectiveMax, 32);
-                copy.SetPlatformTextureSettings(settings);
+                copy.maxTextureSize = maxSize;
+                foreach (string platform in new[] { "Standalone", "Android" })
+                {
+                    var settings = copy.GetPlatformTextureSettings(platform);
+                    if (!settings.overridden || settings.maxTextureSize <= maxSize) continue;
+                    settings.maxTextureSize = maxSize;
+                    copy.SetPlatformTextureSettings(settings);
+                }
             }
             if (dropMips) copy.mipmapEnabled = false;
             copy.userData = tag;
             copy.SaveAndReimport();
             var result = AssetDatabase.LoadAssetAtPath<Texture2D>(output);
-            if (!result || (effectiveMax > 0 && (result.width > effectiveMax || result.height > effectiveMax)))
+            if (!result || !RightSize(result))
             {
                 AssetDatabase.DeleteAsset(output);
                 return null;
@@ -109,8 +116,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             // chain, and BC1 is half of BC3/BC7. So without a bundle estimate (Play Mode, a failed estimate) the copy is
             // kept unmeasured instead of the whole optimisation being skipped; with an estimate the measured saving
             // still decides. before/after stay 0 when unmeasured, which the report shows as unmeasured bytes.
-            if (BundleSizeEstimator.CanEstimate &&
-                (!BundleSizeEstimator.TryMeasure(path, out before) || !BundleSizeEstimator.TryMeasure(output, out after) || after >= before))
+            if (!BundleSizeEstimator.TryMeasure(path, out before) || !BundleSizeEstimator.TryMeasure(output, out after)) before = after = 0;
+            else if (after >= before)
             {
                 AssetDatabase.DeleteAsset(output);
                 return null;

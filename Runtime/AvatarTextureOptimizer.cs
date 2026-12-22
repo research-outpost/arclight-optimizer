@@ -50,7 +50,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer
         public const string OutputFolder = "Assets/Arclight/Optimizer/Cache";
         [Tooltip("Attempt unsupported texture fields using UV0 and property tiling/offset. Incorrect sampling assumptions can cause rendering artifacts.")]
         public bool allowUnsupportedShaders;
-        [Tooltip("Keep the blend shapes MMD dance worlds animate on the Body mesh, so the face still moves in those worlds. Turn off to let Arclight bake them when nothing else animates them.")]
+        [Tooltip("Keep the blend shapes MMD dance worlds animate on the Body mesh, so the face still moves in those worlds, and the first three FX layers, which those worlds switch off. Turn off to let Arclight optimize both.")]
         public bool keepMmdShapes = true;
         [Tooltip("Give every skinned mesh the Hips as root bone and one bounding box sized to everything the avatar can reach, so meshes never vanish in close-ups and meshes that differed only by bounds can merge.")]
         public bool unifiedBounds;
@@ -66,6 +66,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer
         public bool narrowOpaqueTextures;
         [Tooltip("Textures Narrow Opaque Textures keeps in BC7. Use it for one texture whose gradients band, without turning the option off for the avatar. The lossless DXT5 to BC1 step is unaffected.")]
         public System.Collections.Generic.List<Texture2D> narrowOpaqueExclude = new System.Collections.Generic.List<Texture2D>();
+        [Tooltip("Make textures download smaller by reusing compressed blocks that look almost the same. Size, format and texture memory stay the same; colours shift by a level or two of 255. Look at smooth skin close up before uploading. PC only.")]
+        public bool compactTextures;
+        [Tooltip("Round vertex positions, normals and UVs to steps too small to see (no vertex moves more than about 0.003 mm), so meshes and blend shapes compress better. PC only.")]
+        public bool trimMeshPrecision;
         [Tooltip("Re-encode uncompressed (PCM) audio clips as Vorbis in the built avatar. Cuts music and voice lines by roughly an order of magnitude; the sound changes by the codec's loss.")]
         public bool compressAudio;
         [Range(0f, 1f)]

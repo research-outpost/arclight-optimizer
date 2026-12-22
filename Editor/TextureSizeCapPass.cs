@@ -21,27 +21,18 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
     {
         internal sealed class Result { public int Textures, Materials, MenuIcons; public long Bytes; public int Unmeasured; }
 
-        // previous: the texture pass's source -> final map, so a menu control that still names a source which the build
-        // already replaced (generated, cropped) follows through to its capped copy.
         // excluded: textures the component's Exclude Textures From Cap list names, left at their authored size. Capping one
         // would also need its slot repointed, and the list exists so the user keeps a single texture sharp.
         internal static Result Run(GameObject root, AvatarAnalysis analysis, int cap, Action<Object, Object> register,
-            Dictionary<Texture, Texture> previous = null, HashSet<Texture> excluded = null)
+            HashSet<Texture> excluded = null)
         {
             var result = new Result();
             if (cap <= 0 || !analysis.Complete) return result;
-            var renderers = root.GetComponentsInChildren<Renderer>(true).Where(r => r).ToList();
-            var audited = renderers.Where(r => (r is MeshRenderer || r is SkinnedMeshRenderer) && !Exclusions.Excluded(r)).ToList();
-            var exempt = new HashSet<Texture>(analysis.AnimatedObjectValues.OfType<Texture>());
-            foreach (var renderer in renderers.Where(r => !audited.Contains(r))) AddTextures(renderer.sharedMaterials, exempt);
-            foreach (var renderer in audited) AddTextures(analysis.SwappedMaterials(renderer), exempt);
-
             var capped = new Dictionary<Texture2D, Texture2D>();
-            foreach (var texture in audited.SelectMany(r => r.sharedMaterials).Where(m => m)
-                         .SelectMany(m => m.GetTexturePropertyNames().Select(m.GetTexture)).OfType<Texture2D>().Distinct())
+            var textures = Replaceable(root, analysis, out var audited);
+            foreach (var texture in textures)
             {
-                if (!texture || exempt.Contains(texture) || (excluded != null && excluded.Contains(texture)) ||
-                    Math.Max(texture.width, texture.height) <= cap) continue;
+                if (excluded != null && excluded.Contains(texture) || Math.Max(texture.width, texture.height) <= cap) continue;
                 var copy = CappedCopy.Make(texture, cap, dropMips: false, narrowOpaque: false, CappedCopy.Folder, CappedCopy.Marker,
                     "cap", allowCacheSource: true, out long before, out long after);
                 if (!copy) continue;
@@ -52,28 +43,41 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (capped.Count == 0) return result;
 
             // A menu control can name a texture the materials use (MenuIconMerger points an icon at one when they are
-            // identical), and it may still name that texture's *source* after the build replaced it. Both follow the cap,
-            // or the source and the capped copy would both ship.
-            var menuMap = new Dictionary<Texture2D, Texture2D>(capped);
-            if (previous != null)
-                foreach (var pair in previous)
-                    if (pair.Key is Texture2D source && pair.Value is Texture2D final && capped.TryGetValue(final, out var copy))
-                        menuMap[source] = copy;
-            result.MenuIcons = MenuIconMerger.Repoint(root, menuMap);
+            // identical). It follows the cap, or the texture and its capped copy would both ship. A control naming a source
+            // that the build replaced keeps it: the replacement's unused areas are cleared, and the icon would show that.
+            result.MenuIcons = MenuIconMerger.Repoint(root, capped);
+            result.Materials = Repoint(root, audited, capped, register);
+            return result;
+        }
 
-            // One clone per material, naming every capped copy it uses. Renderer slots point at the clones; a material an
-            // animation swaps in keeps its own, so that state shows the authored size.
+        // The textures of the avatar's mesh materials that a copy may replace everywhere they are used (see the class comment).
+        // audited: the renderers whose slots Repoint may change.
+        internal static List<Texture2D> Replaceable(GameObject root, AvatarAnalysis analysis, out List<Renderer> audited)
+        {
+            var renderers = root.GetComponentsInChildren<Renderer>(true).Where(r => r).ToList();
+            var ours = audited = renderers.Where(r => (r is MeshRenderer || r is SkinnedMeshRenderer) && !Exclusions.Excluded(r)).ToList();
+            var exempt = new HashSet<Texture>(analysis.AnimatedObjectValues.OfType<Texture>());
+            foreach (var renderer in renderers.Where(r => !ours.Contains(r))) AddTextures(renderer.sharedMaterials, exempt);
+            foreach (var renderer in audited) AddTextures(analysis.SwappedMaterials(renderer), exempt);
+            return audited.SelectMany(r => r.sharedMaterials).Where(m => m)
+                .SelectMany(m => m.GetTexturePropertyNames().Select(m.GetTexture)).OfType<Texture2D>()
+                .Where(t => t && !exempt.Contains(t)).Distinct().ToList();
+        }
+
+        // One clone per material, naming every copy it uses. Renderer slots point at the clones; a material an animation swaps
+        // in keeps its own, so that state shows the original texture. Returns the number of materials cloned.
+        internal static int Repoint(GameObject root, List<Renderer> audited, Dictionary<Texture2D, Texture2D> copies, Action<Object, Object> register)
+        {
             var clones = new Dictionary<Material, Material>();
             foreach (var material in audited.SelectMany(r => r.sharedMaterials).Where(m => m).Distinct().ToList())
             {
                 var properties = material.GetTexturePropertyNames()
-                    .Where(p => material.GetTexture(p) is Texture2D texture && capped.ContainsKey(texture)).ToArray();
+                    .Where(p => material.GetTexture(p) is Texture2D texture && copies.ContainsKey(texture)).ToArray();
                 if (properties.Length == 0) continue;
                 var copy = new Material(material) { name = material.name };
-                foreach (string property in properties) copy.SetTexture(property, capped[(Texture2D)material.GetTexture(property)]);
+                foreach (string property in properties) copy.SetTexture(property, copies[(Texture2D)material.GetTexture(property)]);
                 clones[material] = copy;
                 register(material, copy);
-                result.Materials++;
             }
             // Slots are written with every Animator unbound: a bound one can write the materials it captured before this
             // pass into an animated slot (see ControllerCommit.Preserving).
@@ -95,7 +99,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             // One save for the whole pass: an unflushed mark dies at the next domain reload and the cleanup can then trash a
             // copy this build is using.
             CacheUsage.FlushUsage();
-            return result;
+            return clones.Count;
         }
 
         private static void AddTextures(IEnumerable<Material> materials, HashSet<Texture> into)
