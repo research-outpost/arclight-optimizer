@@ -433,7 +433,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         }
 
         // True when the GPU decodes alpha 1 everywhere: level 0 in 512-texel tiles at 1:1, then the whole texture into 64, 4, 2 and
-        // 1 pixels for the coarser levels. Guards DXT1 replacements a shader reads alpha from (Fable final review).
+        // 1 pixels for the coarser levels. Guards DXT1 replacements a shader reads alpha from.
         internal static bool OpaqueOnGpu(Texture2D texture)
         {
             const int tile = 512;

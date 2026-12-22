@@ -333,7 +333,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     Empty(host);
                     host.DefaultWeight = 1;
                     // A masked member only folds when its clips hold nothing a mask filters, so the merged layer needs no mask; a
-                    // masked host keeping it would filter the other members' bone curves (Fable final review).
+                    // masked host keeping it would filter the other members' bone curves.
                     host.AvatarMask = null;
                     var hostState = host.StateMachine.AddState("Arclight merged layers", tree);
                     hostState.WriteDefaultValues = true;

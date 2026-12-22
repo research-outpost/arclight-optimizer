@@ -234,7 +234,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     var removed = UnusedObjectRemover.Run(analysis);
                     if (removed.GameObjects + removed.Components > 0)
                     {
-                        // A removed Animator no longer marks its bones as moving; only a full rebuild refreshes that (Fable final review).
+                        // A removed Animator no longer marks its bones as moving; only a full rebuild refreshes that.
                         if (ctx.AvatarRootObject.GetComponentsInChildren<Animator>(true).Length < animators) analysis = AvatarAnalysis.Build(ctx);
                         else analysis.RescanReferences();
                         string summary = "Removed " + OptimizationLog.Plural(removed.GameObjects, "object") + " and " + OptimizationLog.Plural(removed.Components, "component") +
@@ -287,7 +287,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     }
                     if (physics.Receivers + physics.EmptyShapes + physics.Colliders + physics.MergedColliders > 0)
                     {
-                        // Objects kept only for a removed receiver or collider entry can go now (Fable final review).
+                        // Objects kept only for a removed receiver or collider entry can go now.
                         BuildTimings.Step("UnusedObjectRemover");
                         var swept = UnusedObjectRemover.Run(analysis);
                         if (swept.GameObjects + swept.Components > 0)
