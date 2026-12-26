@@ -5,33 +5,27 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Lowers a particle system's Max Particles to the most particles it can ever have alive, so the setting never
-    // limits it and nothing on screen changes. Particles alive at one moment were emitted within the last lifetime,
-    // so the count is at most (highest rate over time) x (longest start lifetime + one frame) plus every burst that
-    // can fire within one lifetime, rounded up per source; a non-looping system also cannot exceed everything it
-    // ever emits. Curve maxima are exact (cubic segments solved), including tangent overshoot.
-    // Left alone: emission over distance (depends on movement), ring-buffer mode (particles outlive their lifetime),
-    // lifetime by emitter speed, sub-emitter targets (other systems emit into them), weighted curve keys, and any
-    // system an animation changes, unless every animated property belongs to a module that only moves, sizes, turns or
-    // colours particles already alive (LookOnlyModules): those cannot change how many are emitted or how long they live.
-    internal static class ParticleUpperBound
+    // Lowers Max Particles to the most a system can ever have alive, so nothing on screen changes. Bound: (highest rate over time) x (longest start
+    // lifetime + one frame) plus every burst that can fire within one lifetime, rounded up per source; for a non-looping system also everything it
+    // ever emits. A trail that may outlive its particle keeps it counted until the trail is gone. Curve maxima are exact (cubic segments solved),
+    // tangent overshoot included.
+    // Left alone: emission over distance (depends on movement), ring-buffer mode (particles outlive their lifetime), lifetime by emitter speed,
+    // sub-emitter targets (other systems emit into them), weighted curve keys, and any system an animation changes outside LookOnlyModules (those
+    // cannot change how many are emitted or how long they live).
+    internal sealed class ParticleUpperBound : Pass
     {
-        // The longest step the simulation takes in one frame is Time.maximumDeltaTime (1/3 s by default); the margin
-        // keeps headroom over that, so a slower-than-default maximumDeltaTime can never shrink the safety window.
+        // The longest step in one frame is Time.maximumDeltaTime (1/3 s by default); the margin is headroom over that for a slower-than-default one.
         internal const float FrameMargin = .5f;
 
-        internal sealed class Result { public int Systems, Removed, Trails, Collisions; public long Before, After; }
-
-        // Also removes systems that can never emit (they still cost a component update every frame), unless
-        // another component references them or they have particle systems below them that their playback starts;
-        // and turns off modules that provably do nothing: per-particle trails whose lifetime is always 0, and
-        // collision that can hit nothing (World mode colliding with no layers, Planes mode with no planes).
-        internal static Result Run(AvatarAnalysis analysis)
+        // Also removes systems that can never emit (they still cost an update every frame), unless another component references them or their
+        // playback starts particle systems below them; and turns off modules that provably do nothing: per-particle trails with lifetime always 0,
+        // collision that can hit nothing (World mode with no layers, Planes mode with no planes).
+        internal override void Run(Edit edit)
         {
-            var result = new Result();
-            if (!analysis.Complete) return result;
-            var root = analysis.Root;
-            var systems = root.GetComponentsInChildren<ParticleSystem>(true);
+            var analysis = edit.Avatar;
+            int lowered = 0, removed = 0, trailsOff = 0, collisionsOff = 0;
+            var systems = analysis.Root.GetComponentsInChildren<ParticleSystem>(true);
+            long before = systems.Sum(s => (long)s.main.maxParticles), after = before;
             var subEmitterTargets = new HashSet<ParticleSystem>();
             foreach (var system in systems)
             {
@@ -42,37 +36,39 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             foreach (var system in systems)
             {
                 var renderer = system.GetComponent<ParticleSystemRenderer>();
-                // Renderer animation (typically material curves) no longer stands the pass down: it cannot change
-                // particle counts, so removal, maxParticles bounding and inert-module cleanup keep their safety argument.
+                // Renderer animation (typically material curves) does not stand the pass down: it cannot change particle counts.
                 if (subEmitterTargets.Contains(system) || analysis.IsAnimated(system, property => !LookOnly(property)) || Exclusions.Excluded(system)) continue;
                 long bound = Bound(system);
                 var main = system.main;
-                // A Stop Action (Disable, Destroy, Callback) still acts when the system ends, even with nothing emitted.
+                // A Stop Action (Disable, Destroy, Callback) still acts at the system's end, even with nothing emitted.
                 if (bound == 0 && main.stopAction == ParticleSystemStopAction.None && !analysis.ReferencesTo(system).Any(c => c != renderer) && !analysis.ReferencesTo(renderer).Any(c => c != system) &&
                     system.GetComponentsInChildren<ParticleSystem>(true).Length == 1)
                 {
-                    result.Removed++;
-                    result.Before += main.maxParticles;
-                    if (renderer) UnityEngine.Object.DestroyImmediate(renderer);
-                    UnityEngine.Object.DestroyImmediate(system);
+                    removed++;
+                    after -= main.maxParticles;
+                    if (renderer) edit.Remove(renderer);
+                    edit.Remove(system);
                     continue;
                 }
-                if (TrailsInert(system)) { var trails = system.trails; trails.enabled = false; result.Trails++; }
-                if (CollisionInert(system)) { var collision = system.collision; collision.enabled = false; result.Collisions++; }
+                if (TrailsInert(system)) { edit.Change(system, () => { var trails = system.trails; trails.enabled = false; }); trailsOff++; }
+                if (CollisionInert(system)) { edit.Change(system, () => { var collision = system.collision; collision.enabled = false; }); collisionsOff++; }
                 if (bound < 0 || bound >= main.maxParticles) continue;
-                result.Systems++;
-                result.Before += main.maxParticles;
-                result.After += bound;
-                main.maxParticles = (int)bound;
+                lowered++;
+                after -= main.maxParticles - bound;
+                edit.Change(system, () => main.maxParticles = (int)bound);
             }
-            return result;
+            if (lowered + removed + trailsOff + collisionsOff > 0)
+                edit.Say("Particles: total Max Particles " + before + " -> " + after + " (" +
+                    (OptimizationLog.Count(lowered, "system lowered to its reachable peak", "systems lowered to their reachable peak") +
+                     OptimizationLog.Count(removed, "system that can never emit removed", "systems that can never emit removed") +
+                     OptimizationLog.Count(trailsOff, "zero-lifetime trail module off", "zero-lifetime trail modules off") +
+                     OptimizationLog.Count(collisionsOff, "collision module that can hit nothing off", "collision modules that can hit nothing off")).TrimEnd(',', ' ') + ").");
         }
 
-        // Serialized ParticleSystem modules that never add, remove or re-time particles: they shape where a particle is born
-        // and how it moves, turns, scales and is tinted or lit. Everything this pass reads or changes lives elsewhere (the main
-        // "InitialModule" with lifetime and Max Particles, emission, lifetime by emitter speed, collision, triggers, which can
-        // kill particles, sub-emitters, trails, and the system's own duration, looping, speed and stop action), so a curve on
-        // any property outside this list still stands the pass down (fail closed, by name).
+        // Serialized modules that never add, remove or re-time particles, only shape birth place, motion, turn, size, tint and light. What this pass
+        // reads or changes lives elsewhere ("InitialModule" with lifetime and Max Particles, emission, lifetime by emitter speed, collision,
+        // triggers, which can kill particles, sub-emitters, trails, the system's duration, looping, speed and stop action): a curve on any property
+        // not listed stands the pass down (fail closed, by name).
         private static readonly string[] LookOnlyModules =
         {
             "ShapeModule.", "VelocityModule.", "InheritVelocityModule.", "ForceModule.", "ExternalForcesModule.", "ClampVelocityModule.", "NoiseModule.",
@@ -98,7 +94,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return true;
         }
 
-        // The most particles the system can have alive, or -1 when it cannot be bounded.
+        // The most particles it can have alive; -1: cannot be bounded.
         internal static long Bound(ParticleSystem system)
         {
             var main = system.main;
@@ -109,32 +105,40 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (!Max(emission.rateOverTime, out float rate) || !Max(main.startLifetime, out float lifetime)) return -1;
             rate = Math.Max(0, rate);
             lifetime = Math.Max(0, lifetime);
+            // Trails that do not die with their particle keep it counted until they run out: their lifetime is a share of the particle's. A share
+            // that follows a curve or the particle's size counts as endless, leaving only what the system can ever emit as a bound.
+            var trails = system.trails;
+            if (trails.enabled && trails.mode == ParticleSystemTrailMode.PerParticle && !trails.dieWithParticles && !TrailsInert(system))
+            {
+                bool known = !trails.sizeAffectsLifetime && (trails.lifetime.mode == ParticleSystemCurveMode.Constant || trails.lifetime.mode == ParticleSystemCurveMode.TwoConstants);
+                lifetime = known && Max(trails.lifetime, out float share) ? lifetime * (1 + share) : float.PositiveInfinity;
+            }
             float duration = Math.Max(main.duration, 1e-4f);
-            // One step advances the simulation by up to FrameMargin times its speed.
+            // One step advances up to FrameMargin times the simulation speed.
             float window = lifetime + FrameMargin * Math.Max(1f, main.simulationSpeed);
 
-            long fromRate = rate > 0 ? (long)Math.Ceiling((double)rate * window) + 1 : 0;
-            long fromBursts = 0, everBursts = 0;
+            // Doubles: a lifetime of infinity (particles that never die) is allowed, and a long would wrap around.
+            double fromRate = rate > 0 ? Math.Ceiling((double)rate * window) + 1 : 0;
+            double fromBursts = 0, everBursts = 0;
             for (int i = 0; i < emission.burstCount; i++)
             {
                 var burst = emission.GetBurst(i);
                 if (!Max(burst.count, out float count)) return -1;
-                long size = (long)Math.Ceiling(Math.Max(0, count));
+                double size = Math.Ceiling(Math.Max(0, count));
                 if (size == 0 || burst.time > duration) continue;
                 double interval = Math.Max(burst.repeatInterval, 1e-4f);
-                long perLoop = (long)Math.Floor((duration - burst.time) / interval) + 1;
+                double perLoop = Math.Floor((duration - burst.time) / interval) + 1;
                 if (burst.cycleCount > 0) perLoop = Math.Min(perLoop, burst.cycleCount);
-                long perWindow = Math.Min(perLoop, (long)Math.Floor(window / interval) + 1);
-                long loops = main.loop ? (long)Math.Ceiling(window / duration) + 1 : 1;
+                double perWindow = Math.Min(perLoop, Math.Floor(window / interval) + 1);
+                double loops = main.loop ? Math.Ceiling(window / duration) + 1 : 1;
                 fromBursts += size * Math.Min(perLoop * loops, perWindow * loops);
                 everBursts += size * perLoop;
             }
-            long bound = fromRate + fromBursts;
-            if (!main.loop) bound = Math.Min(bound, (rate > 0 ? (long)Math.Ceiling((double)rate * duration) + 1 : 0) + everBursts);
-            return bound;
+            double bound = fromRate + fromBursts;
+            if (!main.loop) bound = Math.Min(bound, (rate > 0 ? Math.Ceiling((double)rate * duration) + 1 : 0) + everBursts);
+            return bound < int.MaxValue ? (long)bound : -1;
         }
 
-        // Highest value a MinMaxCurve can take over normalized time.
         internal static bool Max(ParticleSystem.MinMaxCurve curve, out float max)
         {
             max = 0;
@@ -160,7 +164,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return true;
         }
 
-        // Lowest and highest value of the curve over its keys, wrapped or clamped (wrapping repeats the same values).
+        // Lowest and highest value over the keys, wrapped or clamped (wrapping repeats the same values).
         internal static bool Range(AnimationCurve curve, out float low, out float high)
         {
             var keys = curve.keys;
@@ -187,7 +191,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         low = Math.Min(low, v); high = Math.Max(high, v);
                     }
             }
-            // Float evaluation in Unity can differ from the double solution in the last bits.
+            // Unity's float evaluation can differ from the double solution in the last bits.
             float margin = 1e-4f * Math.Max(1, Math.Max(Math.Abs(low), Math.Abs(high)));
             low -= margin; high += margin;
             return true;

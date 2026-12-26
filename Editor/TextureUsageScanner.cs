@@ -36,7 +36,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         public string Status;
         internal bool RepairsPadding => TextureUsageScanner.RepairMipmapPadding && ActiveUses.Any() &&
             ActiveUses.All(use => use.Sampling.Semantics == TextureSemantics.Color);
-        // Computed once per scan by FingerprintService; a new scan starts fresh.
+        // Computed once per scan by FingerprintService.
         internal string CachedRecipe;
         internal string CachedSourceHash;
         public IEnumerable<TextureUsageRecord> ActiveUses => Uses.Where(u => !u.Sampling.NotSampled);
@@ -46,25 +46,28 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
     {
         public readonly List<TextureGroup> Groups = new List<TextureGroup>();
         public readonly List<string> Warnings = new List<string>();
-        // Duplicate texture -> the texture whose group now holds its uses (see MergeDuplicates).
+        // Duplicate texture to the texture whose group holds its uses (see MergeDuplicates).
         public readonly Dictionary<Texture, Texture> Duplicates = new Dictionary<Texture, Texture>();
+        // Textures a particle, trail or line shows, also through a clip, and those any other component holds. No pass rewrites those: the original
+        // ships whole, and a copy for a mesh only adds to it.
+        internal readonly HashSet<Texture> Kept = new HashSet<Texture>();
         internal AnimationSnapshot Animation;
         internal readonly MeshSnapshotCache Meshes = new MeshSnapshotCache();
     }
 
     public static class TextureUsageScanner
     {
-        // Colour textures always get their mipmap padding rebuilt; it gave the smallest downloads on every avatar
-        // measured. This switch exists only so tests written for the plain-padding path can keep using it.
+        // Always rebuilt for colour textures: smallest downloads on every avatar measured. The switch exists only for tests of the plain-padding
+        // path.
         internal const bool RepairMipmapPaddingByDefault = true;
         internal static bool RepairMipmapPadding = RepairMipmapPaddingByDefault;
 
         public static ScanResult Scan(GameObject root) => Scan(root, null);
 
-        // The NDMF overload reads the already-active virtual controller context. The no-context
-        // overload remains useful for editor tooling and deliberately cannot rewrite source clips.
+        // The NDMF overload reads the active virtual controller context; the no-context one is for editor tooling and deliberately cannot rewrite
+        // source clips.
         internal static ScanResult Scan(GameObject root, VirtualControllerContext animationContext,
-            AnimationSnapshot serializedSnapshot = null, OptimizationProgress progress = null)
+            AnimationSnapshot serializedSnapshot = null, OptimizationProgress progress = null, bool allowUnsupportedShaders = false)
         {
             if (!root) throw new ArgumentNullException(nameof(root));
             ShaderAdapterRegistry.BeginScan();
@@ -72,7 +75,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             var groups = new Dictionary<Texture, TextureGroup>();
             var seenUses = new HashSet<string>(StringComparer.Ordinal);
             var config = root.GetComponent<AvatarTextureOptimizer>();
-            bool allowUnsupportedShaders = config && config.allowUnsupportedShaders;
+            allowUnsupportedShaders |= config && config.allowUnsupportedShaders; // The texture pass removes the component: later scans pass it on.
             progress?.Scanning(null, "Scanning animation data");
             var animation = AnimationSnapshot.Analyze(root, animationContext, result.Warnings, serializedSnapshot);
             progress?.CheckCancelled();
@@ -82,19 +85,20 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             var renderers = root.GetComponentsInChildren<Renderer>(true)
                 .Where(r => r is MeshRenderer || r is SkinnedMeshRenderer)
                 .ToArray();
+            result.Kept.UnionWith(root.GetComponentsInChildren<Renderer>(true).Except(renderers).SelectMany(r => r.sharedMaterials)
+                .Concat(animation.OnOtherRenderers.OfType<Material>()).Where(m => m)
+                .SelectMany(m => m.GetTexturePropertyNames().Select(m.GetTexture)).Concat(animation.OnOtherRenderers.OfType<Texture>()).Where(t => t));
+            result.Kept.UnionWith(HeldByComponents(root));
             string orderingWarning = RivalState.OrderingWarning(renderers);
             if (orderingWarning != null) result.Warnings.Add(orderingWarning);
             foreach (var renderer in renderers)
             {
                 progress?.CheckCancelled();
                 var mesh = renderer is SkinnedMeshRenderer skinned ? skinned.sharedMesh :
-                    renderer.GetComponent<MeshFilter>()?.sharedMesh;
+                    renderer.TryGetComponent<MeshFilter>(out var filter) ? filter.sharedMesh : null;
                 string path = AnimationUtility.CalculateTransformPath(renderer.transform, root.transform);
                 if (!mesh) result.Warnings.Add($"{path}: renderer has no mesh.");
-                bool excluded = Exclusions.Excluded(renderer);
-                if (excluded) result.Warnings.Add($"{path}: excluded from Arclight; its textures are retained.");
-                bool ambiguousSlots = excluded || mesh && renderer.sharedMaterials.Length < mesh.subMeshCount;
-                if (!excluded && ambiguousSlots) result.Warnings.Add($"{path}: fewer material slots than submeshes; retained.");
+                if (Exclusions.Excluded(renderer)) result.Warnings.Add($"{path}: excluded from Arclight; its textures are retained.");
 
                 animation.Renderers.TryGetValue(path, out var state);
                 var currentMaterials = renderer.sharedMaterials;
@@ -106,18 +110,18 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     progress?.CheckCancelled();
                     var material = slot < currentMaterials.Length ? currentMaterials[slot] : null;
                     AddMaterialUses(renderer, path, mesh, slot, material, false, null,
-                        ambiguousSlots, allowUnsupportedShaders, groups, result, seenUses, progress);
+                        allowUnsupportedShaders, groups, result, seenUses, progress);
 
                     if (state != null && state.SlotMaterials.TryGetValue(slot, out var candidates))
                     {
                         foreach (var candidate in candidates.OrderBy(m => MaterialIdentity(m), StringComparer.Ordinal))
                             AddMaterialUses(renderer, path, mesh, slot, candidate, true, state,
-                                ambiguousSlots, allowUnsupportedShaders, groups, result, seenUses, progress);
+                                allowUnsupportedShaders, groups, result, seenUses, progress);
                     }
                 }
 
-                // A texture object curve is evaluated by the renderer's current material at the
-                // active state. Include every direct property value on every possible material.
+                // A texture object curve is evaluated by the renderer's current material: include every direct property value on every possible
+                // material.
                 if (state != null)
                 {
                     var candidateMaterials = new List<Material>();
@@ -141,7 +145,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                                     bool present = slot < currentMaterials.Length && currentMaterials[slot] == material;
                                     if (!present && (!state.SlotMaterials.TryGetValue(slot, out var slotCandidates) || !slotCandidates.Contains(material))) continue;
                                     AddUsage(renderer, path, mesh, slot, material, property.Key, texture, sampling,
-                                        true, ambiguousSlots, groups, result, seenUses);
+                                        true, groups, result, seenUses);
                                 }
                             }
                         }
@@ -164,16 +168,38 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             var assumed = result.Groups.SelectMany(g => g.Uses).Where(u => u.Sampling.UnsafeOverride)
                 .Select(u => u.Material.shader.name + " [" + u.Property + "]").Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
             if (assumed.Length > 0)
-                result.Warnings.Add("Unsupported shader override used. Assumes UV0 and property tiling/offset; alternate UVs, screen-space/procedural sampling and animation may show artifacts. Test before uploading. Fields: " + string.Join(", ", assumed));
+                result.Warnings.Add("Unsupported Shaders is on, so Arclight guessed how these shaders place their textures. Look at the avatar before uploading. Shaders and texture slots: " + string.Join(", ", assumed));
             result.Groups.Sort((a, b) => string.CompareOrdinal(AssetDatabase.GetAssetPath(a.Source), AssetDatabase.GetAssetPath(b.Source)));
             return result;
         }
 
-        // A byte-identical texture file with identical import settings imports to an identical texture, so
-        // every use of a copy can use one of them without any visible change, and the copies are then not
-        // uploaded. The first by asset path keeps the merged uses, so coverage covers them together.
-        // Only main-asset Texture2Ds with a TextureImporter qualify (not textures embedded in models).
-        // Textures an excluded renderer uses are left out, so its materials keep pointing at their own copy.
+        // Textures a component names itself, not through a renderer's materials: a particle system's Shape, a light's cookie, a projector's material.
+        // Components the upload drops (build tools' lists) hold nothing.
+        internal static HashSet<Texture> HeldByComponents(GameObject root)
+        {
+            var held = new HashSet<Texture>();
+            foreach (var component in root.GetComponentsInChildren<Component>(true))
+            {
+                if (!component || component is Transform || component is Renderer || component is MeshFilter || AnimationSnapshot.IsStrippedBeforeUpload(component)) continue;
+                using (var serialized = new SerializedObject(component))
+                {
+                    var iterator = serialized.GetIterator();
+                    while (iterator.Next(true))
+                    {
+                        if (iterator.propertyType != SerializedPropertyType.ObjectReference) continue;
+                        if (iterator.objectReferenceValue is Texture texture && texture) held.Add(texture);
+                        else if (iterator.objectReferenceValue is Material material && material)
+                            held.UnionWith(material.GetTexturePropertyNames().Select(material.GetTexture).Where(t => t));
+                    }
+                }
+            }
+            return held;
+        }
+
+        // A byte-identical file with identical import settings imports to an identical texture, so all uses can share one and the copies are not
+        // uploaded. The merged uses go to one that ships anyway (ScanResult.Kept), else the first by asset path, so coverage covers them together.
+        // Only main-asset Texture2Ds with a TextureImporter (not textures embedded in models). Textures of excluded renderers are left out: their
+        // materials keep their own copy.
         private sealed class DuplicateCandidate
         {
             public TextureGroup Group;
@@ -182,17 +208,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             public bool NormalMap;
         }
 
-        // Keep byte-identical files on the old cheap path. Differently encoded PNGs pass a
-        // header/importer bucket, then a memoized pixel signature; only signature matches are
-        // decoded again, retaining one candidate plus one representative pixel array while verifying.
-        // A stat failure (the file moved between the exists check and here, or a path past MAX_PATH)
-        // drops the candidate like an unreadable file below does: it stays separate, next build retries.
+        // A stat failure (file moved since the exists check, or a path past MAX_PATH) keeps the candidate separate, like an unreadable file in
+        // MergeDuplicates; next build retries.
         private static long TryFileLength(string path)
         {
             try { return new FileInfo(path).Length; }
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException || error is PathTooLongException) { return -1; }
         }
 
+        // Byte-identical files take the cheap path. Differently encoded PNGs pass a header/importer bucket, then a memoized pixel signature; only
+        // signature matches are decoded again, holding one candidate and one representative pixel array.
         private static void MergeDuplicates(ScanResult result, OptimizationProgress progress)
         {
             var candidates = result.Groups
@@ -202,12 +227,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                             !c.Group.Uses.Any(u => Exclusions.Excluded(u.Renderer)))
                 .Select(c => (Group: c.Group, Path: c.Path, Size: TryFileLength(c.Path)))
                 .Where(c => c.Size >= 0)
-                .OrderBy(c => c.Path, StringComparer.Ordinal)
+                .OrderByDescending(c => result.Kept.Contains(c.Group.Source)).ThenBy(c => c.Path, StringComparer.Ordinal)
                 .ToArray();
 
             foreach (var bucket in candidates
                 .GroupBy(c => c.Size + "|" +
-                    TextureSafety.SettingsFingerprint((TextureImporter)AssetImporter.GetAtPath(c.Path)))
+                    TextureSafety.DuplicateKey((TextureImporter)AssetImporter.GetAtPath(c.Path), EditorUserBuildSettings.activeBuildTarget))
                 .Where(bucket => bucket.Count() > 1))
             {
                 var byFileHash = new Dictionary<string, List<(TextureGroup Group, string Path)>>(StringComparer.Ordinal);
@@ -216,7 +241,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 {
                     progress?.Scanning(candidate.Group.Source, "Comparing duplicate texture files");
                     string hash;
-                    // A file that cannot be read right now (locked by an import, say) stays separate; the next build tries again.
+                    // Unreadable right now (e.g. locked by an import): stays separate; the next build tries again.
                     try { hash = FingerprintService.FileHash(candidate.Path); }
                     catch (Exception error) when (error is IOException || error is UnauthorizedAccessException) { continue; }
                     progress?.CheckCancelled();
@@ -249,7 +274,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 {
                     Group = c.Group,
                     Path = c.Path,
-                    Settings = TextureSafety.SettingsFingerprint((TextureImporter)AssetImporter.GetAtPath(c.Path)),
+                    Settings = TextureSafety.DuplicateKey((TextureImporter)AssetImporter.GetAtPath(c.Path), EditorUserBuildSettings.activeBuildTarget),
                     NormalMap = ((TextureImporter)AssetImporter.GetAtPath(c.Path)).textureType == TextureImporterType.NormalMap
                 })
                 .OrderBy(c => c.Path, StringComparer.Ordinal)
@@ -269,14 +294,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         candidate.Height = header.Height;
                         if (candidate.NormalMap && (header.BitDepth != 8 ||
                             (header.ColorType != 2 && header.ColorType != 6))) continue;
-                        // Pixels are compared after 16-bit samples are rounded, which proves nothing for a format that keeps 16 bits.
+                        // Pixels are compared after rounding 16-bit samples, which proves nothing for a format that keeps 16 bits.
                         if (header.BitDepth == 16) continue;
                         structural.Add(candidate);
                     }
                     catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
                         error is InvalidOperationException || error is OverflowException || error is ArgumentException)
                     {
-                        // Unsupported or malformed sources remain separate and are handled by normal safety checks.
+                        // Unsupported or malformed: stays separate; the normal safety checks handle it.
                     }
                 }
 
@@ -290,7 +315,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         private static void MergeDecodedDuplicates(ScanResult result, IEnumerable<DuplicateCandidate> candidates, OptimizationProgress progress)
         {
             var bySignature = new Dictionary<string, List<DuplicateCandidate>>(StringComparer.Ordinal);
-            foreach (var candidate in candidates.OrderBy(c => c.Path, StringComparer.Ordinal))
+            foreach (var candidate in candidates.OrderByDescending(c => result.Kept.Contains(c.Group.Source)).ThenBy(c => c.Path, StringComparer.Ordinal))
             {
                 progress?.Scanning(candidate.Group.Source, "Comparing duplicate PNG pixels");
                 string signature = PixelSignature(candidate, progress);
@@ -301,7 +326,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     continue;
                 }
 
-                // Matching signatures are verified pixel by pixel before merging.
+                // Verify matching signatures pixel by pixel.
                 if (!TryDecode(candidate, out var pixels, out var info)) continue;
                 bool merged = false;
                 foreach (var representative in representatives)
@@ -319,9 +344,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
 
-        // Decoded size, alpha, colour metadata and pixel hash, or null if the PNG cannot be decoded. Memoized per
-        // file content in SessionState (it survives Play Mode domain reloads), so repeat runs only hash the file
-        // instead of decoding every candidate. Failures are not memoized.
+        // Decoded size, alpha, colour metadata and pixel hash; null if the PNG cannot be decoded. Memoized per file content in SessionState (survives
+        // Play Mode domain reloads). Failures are not memoized.
         private static string PixelSignature(DuplicateCandidate candidate, OptimizationProgress progress)
         {
             string key;
@@ -338,10 +362,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return signature;
         }
 
-        // For passes outside the scan (expression menu icons): whether two PNG files that differ in their bytes decode to the
-        // same image by the rules duplicate textures merge under: 8-bit, same size, same alpha kind and colour metadata, same
-        // pixels (the memoized signature first, then every pixel). The caller compares the import settings. False when either
-        // file cannot be read or decoded (fail closed: the icons stay separate).
+        // For passes outside the scan (expression menu icons): whether two PNG files decode to the same image by the duplicate texture rules: 8-bit,
+        // same size, alpha kind, colour metadata and pixels (memoized signature first, then every pixel). The caller compares import settings.
+        // Unreadable or undecodable: false (fail closed).
         internal static bool SameDecodedPng(string first, string second)
         {
             var candidates = new List<DuplicateCandidate>();
@@ -361,9 +384,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
             if (candidates[0].Width != candidates[1].Width || candidates[0].Height != candidates[1].Height) return false;
             string a = PixelSignature(candidates[0], null), b = PixelSignature(candidates[1], null);
-            if (a == null || a != b) return false;
-            return TryDecode(candidates[0], out var pixels, out var info) && TryDecode(candidates[1], out var otherPixels, out var otherInfo) &&
-                info.Alpha == otherInfo.Alpha && SameColourMetadata(info, otherInfo) && pixels.SequenceEqual(otherPixels);
+            return a != null && a == b;
         }
 
         private static bool TryDecode(DuplicateCandidate candidate, out Color32[] pixels, out PngInfo info)
@@ -428,9 +449,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 .Select(pair => pair.Key).ToArray())
                 result.Duplicates[alias] = keep.Source;
             result.Duplicates.Add(duplicate.Source, keep.Source);
+            ChannelFormats.ListAlso(duplicate.Source, keep.Source);
         }
         private static void AddMaterialUses(Renderer renderer, string path, Mesh mesh, int slot,
-            Material material, bool fromAnimation, AnimationRendererState state, bool ambiguousSlots,
+            Material material, bool fromAnimation, AnimationRendererState state,
             bool allowUnsupportedShaders, Dictionary<Texture, TextureGroup> groups, ScanResult result,
             HashSet<string> seenUses, OptimizationProgress progress)
         {
@@ -446,29 +468,27 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 if (!texture) continue;
                 var sampling = ShaderAdapterRegistry.Describe(material, property, allowUnsupportedShaders);
                 AddUsage(renderer, path, mesh, slot, material, property, texture, sampling, fromAnimation,
-                    ambiguousSlots, groups, result, seenUses);
+                    groups, result, seenUses);
             }
         }
 
-        // Material property blocks are never serialized: Instantiate, prefab saves and asset bundles all drop them (checked
-        // in Unity 2022.3), so an uploaded avatar has none, and a block found during an upload build is editor state (a
-        // preview tool, for example) that the avatar in game will not have. Only Play Mode keeps it, so only Play Mode
-        // honours it. Tests set the override.
+        // Property blocks are never serialized: Instantiate, prefab saves and asset bundles all drop them (checked in Unity 2022.3). An uploaded
+        // avatar has none; one found during an upload build is editor state (e.g. a preview tool). Only Play Mode keeps and honours them. Tests set
+        // the override.
         internal static bool? HonourPropertyBlocks;
         internal static bool HasPropertyBlock(Renderer renderer) =>
             (HonourPropertyBlocks ?? EditorApplication.isPlayingOrWillChangePlaymode) && renderer.HasPropertyBlock();
 
-        // A renderer property block only matters when it sets something the sampling model reads: any texture slot or
-        // its "<texture>_ST" transform (this also covers borrowed samplers and swapped textures), or a material input
-        // the adapter recorded. Values it sets for anything else (a tint colour, for example) cannot change which texels
-        // are sampled, the same assumption animated float curves already rely on. Unknown inputs keep the blanket rule.
+        // A property block only matters when it sets a texture slot, its "<texture>_ST" (also covers borrowed samplers and swapped textures) or a
+        // material input the adapter recorded. Anything else (e.g. a tint colour) cannot change which texels are sampled, as animated float curves
+        // already assume. Unknown inputs keep the blanket rule.
         internal static bool PropertyBlockMayOverrideSampling(Renderer renderer, int slot, Material material,
             string property, SamplingDescription sampling, out string overridden)
         {
             overridden = null;
             if (!HasPropertyBlock(renderer)) return false;
             if (sampling.MaterialInputs == null) { overridden = "an unmodeled input"; return true; }
-            // A renderer can carry one block for every material and one per material slot; either may apply.
+            // One block for every material and one per slot; either may apply.
             var blocks = new System.Collections.Generic.List<MaterialPropertyBlock> { new MaterialPropertyBlock() };
             renderer.GetPropertyBlock(blocks[0]);
             if (slot >= 0 && slot < renderer.sharedMaterials.Length)
@@ -493,7 +513,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         private static void AddUsage(Renderer renderer, string path, Mesh mesh, int slot, Material material,
             string property, Texture texture, SamplingDescription sampling, bool fromAnimation,
-            bool ambiguousSlots, Dictionary<Texture, TextureGroup> groups,
+            Dictionary<Texture, TextureGroup> groups,
             ScanResult result, HashSet<string> seenUses)
         {
             if (!texture || !material || sampling == null) return;
@@ -505,7 +525,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (!(texture is Texture2D)) warning = "Only ordinary Texture2D assets are supported.";
             if (PropertyBlockMayOverrideSampling(renderer, slot, material, property, sampling, out string blockInput))
                 warning = "Material property block may override sampling: it sets " + blockInput + ".";
-            if (ambiguousSlots) warning = "Ambiguous material/submesh assignment.";
+            if (renderer is MeshRenderer plain && plain.additionalVertexStreams) warning = "The renderer's additional vertex streams may replace the mesh's UVs.";
             if (Exclusions.Excluded(renderer)) warning = "Excluded from Arclight.";
             if (!mesh || submesh < 0) warning = "Missing mesh or submesh.";
             else if (mesh.GetTopology(submesh) != MeshTopology.Triangles) warning = "Non-triangle topology.";
@@ -529,9 +549,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             Texture animatedValue, bool allowUnsupportedShaders)
         {
             if (!material.HasProperty(property) || !animatedValue) return ShaderAdapterRegistry.Describe(material, property, allowUnsupportedShaders);
-            // Adapters commonly inspect the currently assigned texture (for importer semantics,
-            // wrap mode or optional feature paths). Describe each curve value on a short-lived copy
-            // so borrowed samplers and their UV models are unioned conservatively.
+            // Adapters often inspect the assigned texture (importer semantics, wrap mode, optional feature paths). Describe each curve value on a
+            // short-lived copy so borrowed samplers and their UV models are unioned conservatively.
             var copy = new Material(material);
             try
             {
@@ -545,8 +564,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             Dictionary<Texture, TextureGroup> groups, string path, bool allowUnsupportedShaders,
             OptimizationProgress progress)
         {
-            // Material swaps do not change the material's own texture dependency model and
-            // should remain eligible. This check is only for actual texture-property curves.
+            // Only for texture-property curves: material swaps do not change the material's own texture dependency model and stay eligible.
             if (state == null || !state.HasTextureSwap || state.TextureValues.Count == 0) return false;
 
             var materials = groups.Values.SelectMany(g => g.Uses)
@@ -563,11 +581,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 var changed = state.TextureValues.Keys.Where(material.HasProperty)
                     .OrderBy(p => p, StringComparer.Ordinal).ToArray();
                 if (changed.Length == 0) continue;
-                // Uses record each animated property with only its own texture swapped. Curves in
-                // different clips and layers combine freely, so every property may independently hold
-                // its authored texture or any keyframed value (an empty key or missing reference is a
-                // null value). Check that no combination changes any property's sampling from what
-                // the uses describe.
+                // Uses record each animated property with only its own texture swapped, but curves in different clips and layers combine freely:
+                // every property may hold its authored texture or any keyframed value (an empty key or missing reference is null). Check that no
+                // combination changes any property's sampling from what the uses describe.
                 var options = changed.Select(p => state.TextureValues[p].Select(t => t ? t : null)
                     .Concat(new[] { material.GetTexture(p) }).Distinct().ToArray()).ToArray();
                 long combinations = options.Aggregate(1L, (n, o) => n * o.Length);
@@ -625,8 +641,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             public void Dispose() => UnityEngine.Object.DestroyImmediate(Material);
         }
 
-        // Coverage depends on a borrowed sampler only through its wrap modes. With the sampled texture
-        // known, a swapped sampler texture with the same wrap modes samples identically.
+        // Coverage depends on a borrowed sampler only through its wrap modes, so with the sampled texture known, one with the same wrap modes samples
+        // identically.
         internal static bool EquivalentSampling(SamplingDescription left, SamplingDescription right, Texture sampled = null)
         {
             if (left == null || right == null) return left == right;
@@ -641,7 +657,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 var a = leftPaths[i];
                 var b = rightPaths[i];
                 if (a.UvChannel != b.UvChannel || a.Scale != b.Scale || a.Offset != b.Offset) return false;
-                // Without the sampled texture, compare sampler identity; with it, only the wrap modes matter.
+                // Without the sampled texture compare sampler identity; with it only wrap modes matter.
                 bool sameSampler = sampled
                     ? a.WrapU(sampled) == b.WrapU(sampled) && a.WrapV(sampled) == b.WrapV(sampled)
                     : a.FixedRepeat == b.FixedRepeat && a.SamplerTexture == b.SamplerTexture;
@@ -665,8 +681,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             {
                 progress?.CheckCancelled();
                 var state = pair.Value;
-                // Without a virtual controller context, known swaps still contribute coverage here;
-                // TemporaryMaterialSubstituter.IsUnsafeStandaloneSwap blocks their substitution.
+                // Without a virtual controller context, known swaps still add coverage here; TemporaryMaterialSubstituter.IsUnsafeStandaloneSwap
+                // blocks their substitution.
                 string warning = null;
                 if (animation.Uninspectable)
                     warning = "Animation references could not be inspected. Skipped; original texture retained.";
@@ -688,7 +704,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     progress?.CheckCancelled();
                     var uses = group.Uses.Where(u => u.RendererPath == pair.Key).ToArray();
                     if (uses.Length == 0) continue;
-                    // A use the pass already rejected keeps its more specific reason (mirrors ApplyFloatAnimationSafety).
+                    // A use already rejected keeps its more specific reason (mirrors ApplyFloatAnimationSafety).
                     bool noted = false;
                     foreach (var use in uses) if (use.Warning == null) { use.Warning = warning; noted = true; }
                     if (noted && (group.Warning == null || warning.StartsWith("Animation", StringComparison.Ordinal) ||
@@ -701,17 +717,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 const string warning = "Animation references could not be inspected. Skipped; original texture retained.";
                 foreach (var group in result.Groups)
                 {
-                    // Same specificity rule as the loops above: a rejection already on record keeps its reason.
+                    // As above: a rejection already on record keeps its reason.
                     foreach (var use in group.Uses) if (use.Warning == null) use.Warning = warning;
                     if (group.Warning == null) group.Warning = warning;
                 }
             }
         }
 
-        // A float curve can only change a use's coverage through a material value its adapter read
-        // while describing it. Colour/strength animation is therefore safe. Animation of a read value
-        // is modeled when its range is bounded and it only moves UV transforms (see AnimatedSampling);
-        // otherwise, and for uses with unknown material inputs, it is retained.
+        // A float curve only changes coverage through a material value the adapter read, so colour/strength animation is safe. Animation of a read
+        // value is modeled when its range is bounded and it only moves UV transforms (see AnimatedSampling); otherwise, and with unknown material
+        // inputs, the texture is retained.
         private static void ApplyFloatAnimationSafety(ScanResult result, string path, AnimationRendererState state,
             bool allowUnsupportedShaders, OptimizationProgress progress)
         {
@@ -721,8 +736,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 progress?.CheckCancelled();
                 foreach (var use in group.Uses)
                 {
-                    // A use the adapter already rejected keeps that reason (matcap, unmodeled field, ...); the animation
-                    // note would replace it with a less specific one and point at the wrong fix.
+                    // An adapter's rejection keeps its reason (matcap, unmodeled field, ...); the animation note is less specific and would point at
+                    // the wrong fix.
                     if (use.RendererPath != path || use.Warning != null) continue;
                     var inputs = use.Sampling.MaterialInputs;
                     var affecting = state.FloatProperties.Where(p => inputs == null || inputs.Contains(p))
@@ -731,7 +746,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     SamplingDescription expanded = null;
                     string reason = inputs == null ? "the shader adapter does not report its inputs"
                         : use.Sampling.NotSampled || !use.Sampling.Supported ? "the texture is not sampled through a modeled path"
-                        // Swap combinations are checked at current values only; do not combine them with animated ranges.
+                        // Swap combinations are checked at current values only: not combined with animated ranges.
                         : state.TextureValues.Keys.Any(p => p != use.Property && use.Material.HasProperty(p))
                             ? "texture swaps on other properties of this material are not modeled together with it"
                         : AnimatedSampling.TryExpand(use, state, affecting, allowUnsupportedShaders, out expanded);
@@ -749,6 +764,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         private static void ValidateGroups(ScanResult result, OptimizationProgress progress)
         {
+            var faults = new List<string>();
             foreach (var group in result.Groups)
             {
                 progress?.Scanning(group.Source, "Checking texture uses");
@@ -779,14 +795,20 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         }
                     }
                     catch (OperationCanceledException) { throw; }
-                    catch (Exception e) { group.Warning = e.Message; }
+                    catch (Exception e) { group.Warning = Refused(group, e); }
                     if (group.Warning == null)
                     {
                         try { TextureSafety.ValidateUsage(group); group.Status = "Eligible"; }
                         catch (OperationCanceledException) { throw; }
-                        catch (Exception e) { group.Warning = e.Message; group.Status = "Importer blocked"; }
+                        catch (Exception e) { group.Warning = Refused(group, e); group.Status = "Importer blocked"; }
                     }
                 }
+            }
+            if (faults.Count > 0) result.Warnings.Add(ReportStops.Faults(faults));
+            string Refused(TextureGroup group, Exception e)
+            {
+                if (ReportStops.Unexpected(e)) faults.Add(group.Source.name + ", " + ReportStops.Reason(e));
+                return ReportStops.Reason(e);
             }
             foreach (var group in result.Groups)
             {

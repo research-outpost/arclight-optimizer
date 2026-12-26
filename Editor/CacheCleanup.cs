@@ -3,18 +3,17 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using UnityEditor;
+using UnityEngine.SceneManagement;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Automatic removal of cached outputs that no recent build has used. Every cached PNG can be
-    // regenerated from its source, so removal only costs a later rebuild. Only PNGs this optimizer
-    // generated (identified by importer userData) are touched; they move to the system trash.
+    // Removes cached outputs no recent build used; all can be regenerated from their source, so it only costs a later rebuild. Only files this
+    // optimizer generated (images, .asset textures and sounds, identified by importer userData); they move to the system trash.
     internal static class CacheCleanup
     {
         internal const int UnusedDays = 30;
-        // Analysis-only records (unchanged/not-smaller verdicts) have no PNG on disk; evicting them on the PNG clock
-        // cost nothing to gain and made anyone building less than monthly re-run the pixel decode and the bundle
-        // size estimate every single time. They age on a longer clock; active avatars refresh on every cache hit.
+        // Analysis-only records (unchanged/not-smaller verdicts) have no PNG on disk: evicting them on the PNG clock gains nothing and makes anyone
+        // building less than monthly redo the pixel decode and bundle size estimate every time. Active avatars refresh on every cache hit.
         internal const int AnalysisUnusedDays = 4 * UnusedDays;
         private const string OwnerPrefix = "AvatarTextureOptimizer:";
 
@@ -25,6 +24,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         {
             internal readonly List<string> Assets = new List<string>();
             internal readonly List<string> StagingFiles = new List<string>();
+            internal readonly HashSet<string> InUse = new HashSet<string>(StringComparer.Ordinal); // Would go, but see KeepUsedElsewhere.
             internal long Bytes;
             internal int StaleEntries;
             internal int Today;
@@ -33,9 +33,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             internal bool IsEmpty => Assets.Count == 0 && StagingFiles.Count == 0 && StaleEntries == 0;
         }
 
-        // Before 1.3.7 the cache lived in Assets/Arclight/Optimizer/Textures/Cache. Moving the folder with the AssetDatabase
-        // keeps every GUID, so the cache's mappings (object references) and the reports stay valid. Only when the new folder
-        // does not exist yet; an emptied Textures folder is removed.
+        // Cache folder before 1.3.7. Moving it with the AssetDatabase keeps every GUID, so mappings (object references) and reports stay valid. Only
+        // when the new folder does not exist yet; an emptied Textures folder is removed.
         private const string OldFolder = "Assets/Arclight/Optimizer/Textures/Cache";
 
         [InitializeOnLoadMethod]
@@ -46,8 +45,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (!AssetDatabase.IsValidFolder(OldFolder)) return;
             if (AssetDatabase.IsValidFolder(AvatarTextureOptimizer.OutputFolder))
             {
-                // A batchmode build can create the new folder (EnsureFolder) before this delayCall runs, or the
-                // delayCall never runs at all; say so instead of silently orphaning the old cache's GUIDs, mappings and reports.
+                // A batchmode build can create the new folder (EnsureFolder) before this delayCall runs, or it never runs: say so instead of silently
+                // orphaning the old cache's GUIDs, mappings and reports.
                 UnityEngine.Debug.LogWarning("Arclight Optimizer: the pre-1.3.7 cache at " + OldFolder + " was not moved because " + AvatarTextureOptimizer.OutputFolder + " already exists; merge or delete " + OldFolder + " manually.");
                 return;
             }
@@ -61,30 +60,20 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         internal static Plan Prepare(string folder = AvatarTextureOptimizer.OutputFolder, int today = -1, int unusedDays = UnusedDays)
         {
-            // Manual clear (negative window) still clears everything; otherwise analysis records never age faster
-            // than their floor, and never slower than a caller's explicit window.
+            // Manual clear (negative window) clears everything; otherwise analysis records age no faster than their floor and no slower than a
+            // caller's explicit window.
             var plan = new Plan { Today = today < 0 ? Today : today, UnusedDays = unusedDays,
                 AnalysisUnusedDays = unusedDays < 0 ? -1 : Math.Max(unusedDays, AnalysisUnusedDays) };
             if (!AssetDatabase.IsValidFolder(folder)) return plan;
             TextureSafety.ValidateFolder(folder);
+            CacheUsage.FlushUsage();
             var cache = LoadOwnedCache(folder);
-            var kept = new HashSet<string>(StringComparer.Ordinal);
-            if (cache)
-            {
-                foreach (var mapping in cache.mappings)
-                {
-                    if (IsStale(plan, mapping.lastUsedDay)) plan.StaleEntries++;
-                    else if (mapping.replacement) kept.Add(AssetDatabase.GetAssetPath(mapping.replacement));
-                }
-                // Read/Write-off copies have a file on disk, so they age on the file clock like generated mappings.
-                foreach (var drop in cache.readableDrops ?? new List<ReadableDropCopy>())
-                {
-                    if (IsStale(plan, drop.lastUsedDay)) plan.StaleEntries++;
-                    else if (drop.copy) kept.Add(AssetDatabase.GetAssetPath(drop.copy));
-                }
-                plan.StaleEntries += cache.unchangedTextures.Count(e => IsAnalysisStale(plan, e.lastUsedDay)) +
-                    (cache.nonBeneficialTextures?.Count(e => IsAnalysisStale(plan, e.lastUsedDay)) ?? 0);
-            }
+            // Read/Write-off copies have a file on disk, so they age on the file clock like generated mappings.
+            var entries = !cache ? new List<(string File, int Day)>() : cache.mappings.Select(m => (File: PathOf(m.replacement), Day: m.lastUsedDay))
+                .Concat((cache.readableDrops ?? new List<ReadableDropCopy>()).Select(d => (File: PathOf(d.copy), Day: d.lastUsedDay))).ToList();
+            // A file something else uses has its day in the usage record, whatever its entry says.
+            var kept = new HashSet<string>(entries.Where(e => e.File.Length > 0 && !IsStale(plan, e.Day)).Select(e => e.File)
+                .Concat(CacheUsage.LoadUsage().Where(p => !IsStale(plan, p.Value)).Select(p => p.Key)), StringComparer.Ordinal);
             foreach (string file in Directory.GetFiles(folder).Select(p => p.Replace('\\', '/')).OrderBy(p => p, StringComparer.Ordinal))
             {
                 // Only names Arclight makes: "_flatten_" plus a 32-digit GUID (SourceImages, TextureSafety), or a PNG being written.
@@ -98,14 +87,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     plan.StagingFiles.Add(file);
                     plan.Bytes += new FileInfo(file).Length;
                 }
-                // Generated outputs are PNGs; a Read/Write-off copy keeps its source's file type (ReadableTextureCopies).
+                // Outputs are PNGs; a Read/Write-off copy keeps its source's file type (ReadableTextureCopies).
                 else if ((file.EndsWith(".png", StringComparison.OrdinalIgnoreCase) || SourceImages.IsFlattened(file)) && !kept.Contains(file) && IsGeneratedOutput(file))
                 {
                     plan.Assets.Add(file);
                     plan.Bytes += new FileInfo(file).Length;
                 }
             }
-            // Each folder's orphan metas carry that folder's own userData marker, not the main folder's.
+            // Each folder's orphan metas carry that folder's own userData marker.
             PrepareTracked(plan, folder + "/Audio", AudioMonoConverter.IsGenerated, decodeCopies: true, ownerMarker: "ArclightMono:");
             PrepareTracked(plan, folder + "/Audio/Vorbis", AudioCompressor.IsGenerated, decodeCopies: false, ownerMarker: "ArclightVorbis:");
             PrepareTracked(plan, folder + "/MenuIcons", MenuIconOptimizer.IsGenerated, decodeCopies: false, ownerMarker: MenuIconOptimizer.Marker);
@@ -114,12 +103,43 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             PrepareTracked(plan, folder + "/Repacked", TextureRepacker.IsGenerated, decodeCopies: false, ownerMarker: TextureRepacker.Marker);
             PrepareTracked(plan, folder + "/Shrunk", TextureShrinker.IsGenerated, decodeCopies: false, ownerMarker: TextureShrinker.Marker);
             PrepareTracked(plan, folder + "/Crops", TextureCropper.IsGenerated, decodeCopies: false, ownerMarker: "ArclightCrop:");
+            PrepareTracked(plan, TextureCropper.BlockFolder(folder), TextureCropper.IsBlockCopy, decodeCopies: false, ownerMarker: TextureCropper.BlockMarker);
+            KeepUsedElsewhere(plan, folder);
+            plan.StaleEntries = entries.Count(e => IsStale(plan, e.Day) && !kept.Contains(e.File) && !plan.InUse.Contains(e.File));
+            if (cache)
+                plan.StaleEntries += cache.unchangedTextures.Count(e => IsAnalysisStale(plan, e.lastUsedDay)) +
+                    (cache.nonBeneficialTextures?.Count(e => IsAnalysisStale(plan, e.lastUsedDay)) ?? 0);
             return plan;
         }
 
-        // Generated mono clips and texture crops (identified by importer userData) follow the same 30-day rule, using
-        // the last-used record their passes keep. A file with no record yet starts its 30 days now, except on a manual clear. Leftover temporary
-        // audio decode copies from an interrupted build are removed.
+        private static string PathOf(UnityEngine.Object asset) => asset ? AssetDatabase.GetAssetPath(asset) : "";
+
+        // An avatar baked by hand, any user asset that took over one of its materials, and what stands in an open scene (saved or not) use these
+        // files for good, and no build makes them again for it. Checked only when there is something to remove.
+        private static void KeepUsedElsewhere(Plan plan, string folder)
+        {
+            if (plan.Assets.Count == 0) return;
+            var holders = AssetDatabase.GetAllAssetPaths().Where(path => path.StartsWith("Assets/", StringComparison.Ordinal) &&
+                !path.StartsWith(folder + "/", StringComparison.Ordinal) && !RivalState.IsBuildOutput(path) && Holds.Contains(Path.GetExtension(path))).ToArray();
+            var used = new HashSet<string>(AssetDatabase.GetDependencies(holders, false), StringComparer.Ordinal);
+            var roots = Enumerable.Range(0, SceneManager.sceneCount).Select(SceneManager.GetSceneAt).Where(s => s.isLoaded).SelectMany(s => s.GetRootGameObjects());
+            used.UnionWith(EditorUtility.CollectDependencies(roots.ToArray()).Select(PathOf));
+            plan.InUse.UnionWith(plan.Assets.Where(used.Contains));
+            if (plan.InUse.Count == 0) return;
+            plan.Assets.RemoveAll(plan.InUse.Contains);
+            plan.Bytes -= plan.InUse.Sum(file => new FileInfo(file).Length);
+            // Counts as a use today, or every later build would ask again. Clearing by hand says nothing about use.
+            if (plan.UnusedDays < 0) return;
+            var usage = CacheUsage.LoadUsage();
+            foreach (string file in plan.InUse) usage[file] = plan.Today;
+            CacheUsage.SaveUsage(usage);
+        }
+
+        // File types that can reference a texture or sound on an avatar.
+        private static readonly HashSet<string> Holds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".asset", ".mat", ".prefab", ".unity", ".controller", ".overrideController", ".anim" };
+
+        // Generated sounds, menu icons and textures (identified by importer userData) follow the same 30-day rule, by the last-used record their passes
+        // keep. No record yet: the 30 days start now, except on a manual clear. Leftover audio decode copies from an interrupted build are removed.
         private static void PrepareTracked(Plan plan, string folder, Func<string, bool> generated, bool decodeCopies, string ownerMarker)
         {
             if (!AssetDatabase.IsValidFolder(folder)) return;
@@ -129,16 +149,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             {
                 if (file.EndsWith(".meta", StringComparison.Ordinal))
                 {
-                    // An orphaned meta of a generated file (its asset is already gone, our userData still inside)
-                    // goes with the sweep instead of waiting for Unity's own meta garbage collection.
+                    // Orphaned meta of a generated file (asset gone, our userData inside): removed here instead of waiting for Unity's meta garbage
+                    // collection.
                     string asset = file.Substring(0, file.Length - ".meta".Length);
                     if (!File.Exists(asset) && File.ReadAllText(file).Contains(ownerMarker)) plan.StagingFiles.Add(file);
                     continue;
                 }
-                // AudioMonoConverter names its decode copies by a GUID (12 hex digits of the clip hash before 1.2.3) plus "_decode".
+                // AudioMonoConverter names decode copies by a GUID (12 hex digits of the clip hash before 1.2.3) plus "_decode".
                 bool decode = decodeCopies && System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileNameWithoutExtension(file), "^([0-9A-Fa-f]{12}|[0-9a-f]{32})_decode$");
                 if (!decode && !generated(file)) continue;
-                // A manual clear (UnusedDays < 0) removes every generated file, recorded or not.
+                // Manual clear (UnusedDays < 0) removes every generated file, recorded or not.
                 if (!decode && plan.UnusedDays >= 0 && !usage.ContainsKey(file)) { usage[file] = plan.Today; recorded = true; continue; }
                 if (!decode && plan.UnusedDays >= 0 && !IsStale(plan, usage[file])) continue;
                 plan.Assets.Add(file);
@@ -147,24 +167,23 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (recorded) CacheUsage.SaveUsage(usage);
         }
 
-        // Tests pass moveToTrash: false so fixtures do not fill the user's trash.
+        // Tests pass moveToTrash: false to keep fixtures out of the user's trash.
         internal static void Apply(Plan plan, string folder = AvatarTextureOptimizer.OutputFolder, bool moveToTrash = true)
         {
-            // Load before deleting: a foreign manifest must stop Apply while every file is still untouched.
+            // Load before deleting: a foreign manifest must stop Apply while every file is untouched.
             var cache = LoadOwnedCache(folder);
             var failed = new List<string>();
             bool allRemoved = plan.Assets.Count == 0 || (moveToTrash
                 ? AssetDatabase.MoveAssetsToTrash(plan.Assets.ToArray(), failed)
                 : AssetDatabase.DeleteAssets(plan.Assets.ToArray(), failed));
-            // A false return that names no file still guarantees nothing was removed: name them all.
+            // False without naming a file still guarantees nothing was removed: name them all.
             if (!allRemoved && failed.Count == 0) failed.AddRange(plan.Assets);
-            // The files go first, the records after: pruning the manifest up front dropped entries whose PNGs
-            // survived a partial failure, stranding the files with no entry to keep them tracked. A stale entry
-            // whose file the API failed to remove stays, so the next sweep removes the pair together.
+            // Files first, records after: pruning the manifest first drops entries whose PNGs survive a partial failure, so nothing tracks those
+            // files. A stale entry whose file is still there (not removed, or used elsewhere) stays.
             if (cache)
             {
-                cache.mappings.RemoveAll(m => IsStale(plan, m.lastUsedDay) && !SurvivedDeletion(m.replacement, failed));
-                cache.readableDrops?.RemoveAll(d => IsStale(plan, d.lastUsedDay) && !SurvivedDeletion(d.copy, failed));
+                cache.mappings.RemoveAll(m => IsStale(plan, m.lastUsedDay) && !StillThere(m.replacement));
+                cache.readableDrops?.RemoveAll(d => IsStale(plan, d.lastUsedDay) && !StillThere(d.copy));
                 cache.unchangedTextures.RemoveAll(e => IsAnalysisStale(plan, e.lastUsedDay));
                 cache.nonBeneficialTextures?.RemoveAll(e => IsAnalysisStale(plan, e.lastUsedDay));
                 EditorUtility.SetDirty(cache);
@@ -172,8 +191,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
             var usage = CacheUsage.LoadUsage();
             bool usageChanged = false;
-            // Forget every record whose generated file is no longer on disk, not just this sweep's removals:
-            // clips deleted by hand, or removed after an earlier failed sweep, would leak their record forever.
+            // Every record whose file is gone, not just this sweep's: clips deleted by hand, or removed after an earlier failed sweep, would leak
+            // theirs forever.
             foreach (string path in usage.Keys.ToList())
                 if (!File.Exists(path)) { usage.Remove(path); usageChanged = true; }
             if (usageChanged) CacheUsage.SaveUsage(usage);
@@ -186,21 +205,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 throw new IOException("Could not remove: " + string.Join(", ", failed));
         }
 
-        // True only for a mapping whose PNG the removal API reported as failed and that is really still on disk.
-        private static bool SurvivedDeletion(UnityEngine.Object replacement, List<string> failed)
-        {
-            string path = replacement ? AssetDatabase.GetAssetPath(replacement) : "";
-            return path.Length > 0 && failed.Contains(path) && File.Exists(path);
-        }
+        private static bool StillThere(UnityEngine.Object replacement) => File.Exists(PathOf(replacement));
 
         private static readonly HashSet<string> Pending = new HashSet<string>(StringComparer.Ordinal);
 
-        // SessionState survives the domain reloads that discard the static Pending set and the queued delayCall.
-        // One key holds one "folder<TAB>trash flag" line per scheduled folder; ResumeScheduled re-arms them.
+        // SessionState survives the domain reloads that discard the static Pending set and the queued delayCall. One "folder<TAB>trash flag" line per
+        // scheduled folder; ResumeScheduled re-arms them.
         internal const string PendingKey = "dev.okarin.avatar-texture-optimizer.pending-cleanup";
 
-        // Run after the synchronous avatar passes refresh last-used dates and finish generating PNGs.
-        // Coalesce avatars sharing one cache; do not scan or save anything during inspector repaint.
+        // Runs after the synchronous avatar passes refresh last-used dates and finish generating PNGs. Coalesces avatars sharing one cache; never
+        // scan or save during inspector repaint.
         internal static void Schedule(string folder, bool moveToTrash = true)
         {
             if (!Pending.Add(folder)) return;
@@ -220,10 +234,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             else SessionState.SetString(PendingKey, string.Join("\n", kept));
         }
 
-        // InitializeOnLoad methods run after every reload, when the previous life's delayCall and Pending are
-        // already gone; re-arm each still-marked folder through the normal Schedule path so orphaned staging
-        // files do not wait for some later build to schedule a cleanup. A folder that no longer exists is
-        // forgotten; a cleanup whose Apply threw keeps its marker, so the next reload retries it.
+        // Runs after every reload, when the previous delayCall and Pending are gone: re-arms each marked folder through Schedule, so orphaned staging
+        // files do not wait for some later build. A missing folder is forgotten; a cleanup whose Apply threw keeps its marker, so the next reload
+        // retries it.
         [InitializeOnLoadMethod]
         private static void ResumeScheduled()
         {
@@ -270,13 +283,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         }
     }
 
-    // Last build day each generated file (mono and Vorbis clips, capped textures, texture crops) was used, for the cache
-    // cleanup's 30-day rule. The record file keeps its historical name.
+    // Last build day each generated file (mono and Vorbis clips, capped textures, texture crops) was used, for the 30-day rule. The record file keeps
+    // its historical name.
     internal static class CacheUsage
     {
-        // Kept in Library: it is per machine, like the builds that refresh it, and changing it never reimports anything. Test fixtures
-        // redirect the cache folder into themselves (AutomaticTextureOptimizer.CacheFolder); the record follows that
-        // redirect, so fixtures never touch the shared machine-wide file.
+        // In Library: per machine, like the builds that refresh it, and changing it reimports nothing. Test fixtures redirect the cache folder
+        // (AutomaticTextureOptimizer.CacheFolder); the record follows, so they never touch the shared file.
         private static string UsageFile => AutomaticTextureOptimizer.CacheFolder == AvatarTextureOptimizer.OutputFolder
             ? "Library/AvatarTextureOptimizer/audio-usage.json"
             : AutomaticTextureOptimizer.CacheFolder + "/audio-usage.json";
@@ -303,31 +315,18 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             File.WriteAllText(UsageFile, UnityEngine.JsonUtility.ToJson(stored));
         }
 
-        // Shared last-used record for generated files the cache cleanup tracks (mono clips and texture crops).
-        // Marking used loaded and rewrote the whole file per clip, so marks land in usagePending instead and the
-        // mono pass saves once at its end (try/finally in Convert, so a pass that throws part-way still keeps what
-        // it marked). Passes with no end point here (texture crops) have their marks dropped, not written late:
-        // the next pass starts from the on-disk record, so at most one build's crop re-touches are lost. Entries
-        // only start their staleness clock, and the cache cleanup records any generated file it finds unrecorded,
-        // so the cost is at most 30 more days before that crop goes.
-        private static Dictionary<string, int> usagePending;
+        // Used since the last save. Saved by the build once, after its last pass, and by the cleanup before it judges anything, so no pass has to.
+        private static readonly HashSet<string> used = new HashSet<string>(StringComparer.Ordinal);
 
-        // Start a pass from the on-disk record: the cache cleanup may have pruned it since the last marks, and marks left over
-        // from a pass with no end point (texture crops) are not carried into this one.
-        internal static void BeginPass() => usagePending = null;
+        internal static void MarkUsed(string path) => used.Add(path);
 
-        internal static void MarkUsed(string path)
-        {
-            if (usagePending == null) usagePending = LoadUsage();
-            usagePending[path] = CacheCleanup.Today;
-        }
-
-        // Write the marks collected so far and forget them; the next pass reloads, which also drops records the
-        // cache cleanup has since pruned.
         internal static void FlushUsage()
         {
-            if (usagePending != null) SaveUsage(usagePending);
-            usagePending = null;
+            if (used.Count == 0) return;
+            var usage = LoadUsage();
+            foreach (string path in used) usage[path] = CacheCleanup.Today;
+            SaveUsage(usage);
+            used.Clear();
         }
     }
 }

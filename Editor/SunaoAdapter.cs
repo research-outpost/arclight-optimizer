@@ -4,26 +4,23 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Sunao Shader 1.6.x (audited: 1.6.2), every entry. All passes (forward, outline, shadow caster) build
-    // their UV as uv0 * _MainTex_ST; with UV animation and scrolling off, MainUV and SubUV are both that UV:
-    //  - _MainTex, _MetallicGlossMap (own samplers) and _SubTex, _AlphaMask, _OcclusionMap, _ShadeMask, _LightMask,
-    //    _RimLitMask, _MatCapMask, _OutLineTexture (the main texture's sampler) read it directly.
-    //  - _OutLineMask is read at it in the outline and shadow vertex stages (tex2Dlod, own sampler).
-    //  - _BumpMap reads MixingTransformTex(SubUV, _MainTex_ST, _BumpMap_ST): the main transform applied twice, then its own.
-    //  - _EmissionMap and _EmissionMap2 read MixingTransformTex(uv0, _MainTex_ST, own ST), own samplers; emission
-    //    animation and scrolling must be off.
-    // Decals, parallax emission and matcaps move sampling off the mesh UVs and are retained.
-    // Crop basis (TextureCropper), audited on the 1.6.2 Cginc sources: the main UV (uv0 * _MainTex_ST) feeds only texture
-    // lookups, except decal placement (SS_Decal.cginc reads IN.uv while _DecalEnable is on), so with the decal off every
-    // fragment path that is exactly uv0 * _MainTex_ST names _MainTex. No _TexelSize of these fields is read. The normal map
-    // applies the main transform twice and the outline mask is read in vertex stages, so neither gets a basis; the emission
-    // maps get one only while their own ST is identity.
-    // Fur (audited 2026-11-16 on 1.6.2): its two non-fur passes and shadow caster build from the same Core/SC sources as the other
-    // entries; the two fur passes (SunaoShader_FR + SunaoShader_Geom) emit shells from edge midpoints of each triangle, so their
-    // UVs stay inside the triangle (uv0 * _MainTex_ST, UV animation guarded above). _FurMask is read there with tex2Dlod at that
-    // UV (own sampler, MonoColor of .rgb). _FurShapeTex is read at frac(MainUV * width) (a tiled pattern) and is retained;
-    // _FurTex and _FurDirection are declared but never read. The fur pattern (frac(dot(MainUV, ...))) and shell roughness
-    // (frac(dot(uv, ...))) take the transformed UV as a coordinate, so a Fur material is never cropped.
+    // Sunao Shader 1.6.x (audited: 1.6.2), every entry. All passes (forward, outline, shadow caster) build their UV as uv0 * _MainTex_ST; with UV
+    // animation and scrolling off, MainUV and SubUV are both that UV:
+    // - _MainTex, _MetallicGlossMap (own samplers) and _SubTex, _AlphaMask, _OcclusionMap, _ShadeMask, _LightMask, _RimLitMask, _MatCapMask,
+    //   _OutLineTexture (main texture's sampler) read it directly; the shadow caster reads _AlphaMask through its own sampler.
+    // - _OutLineMask: at it, in the outline and shadow vertex stages (tex2Dlod, own sampler).
+    // - _BumpMap: MixingTransformTex(SubUV, _MainTex_ST, _BumpMap_ST), the main transform twice, then its own.
+    // - _EmissionMap, _EmissionMap2: MixingTransformTex(uv0, _MainTex_ST, own ST), own samplers; emission animation and scrolling must be off.
+    // - Decals, parallax emission and matcaps move sampling off the mesh UVs: retained.
+    // Crop basis (TextureCropper), audited on the 1.6.2 Cginc sources: the main UV feeds only texture lookups, except decal placement (SS_Decal.cginc
+    // reads IN.uv while _DecalEnable is on), so with the decal off every fragment path that is exactly uv0 * _MainTex_ST names _MainTex. No
+    // _TexelSize of these fields is read. No basis for the normal map (main transform twice) and the outline mask (vertex stages); emission maps only
+    // while their own ST is identity.
+    // Fur (audited 2026-11-16 on 1.6.2): its two non-fur passes and shadow caster build from the same Core/SC sources; the two fur passes
+    // (SunaoShader_FR + SunaoShader_Geom) emit shells from edge midpoints of each triangle, so their UVs stay inside it (uv0 * _MainTex_ST, UV
+    // animation guarded above). They read _FurMask with tex2Dlod at that UV (own sampler, MonoColor of .rgb). _FurShapeTex is read at frac(MainUV *
+    // width) (a tiled pattern): retained. _FurTex and _FurDirection are declared but never read. The fur pattern (frac(dot(MainUV, ...))) and shell
+    // roughness (frac(dot(uv, ...))) take the transformed UV as a coordinate: a Fur material is never cropped.
     internal sealed class SunaoAdapter : ITextureSamplingAdapter
     {
         private const string Id = "sunao-1.6-static-v1";
@@ -59,7 +56,18 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 case "_OutLineTexture": return Path(material, TextureSemantics.Color, mainScale, mainOffset, true, TextureChannels.All, croppable);
                 case "_MetallicGlossMap": return Path(material, TextureSemantics.Data, mainScale, mainOffset, false, TextureChannels.All, croppable);
                 case "_MatCapMask": return Path(material, TextureSemantics.Data, mainScale, mainOffset, true, TextureChannels.All, croppable);
-                case "_AlphaMask": case "_OcclusionMap": case "_ShadeMask": case "_LightMask": case "_RimLitMask":
+                case "_AlphaMask":
+                {
+                    var alpha = Path(material, TextureSemantics.Data, mainScale, mainOffset, true, TextureChannels.RGB, croppable);
+                    // The second sampler is a path of its own only where the mask's wrap mode differs from the borrowed one.
+                    var path = alpha.Paths[0];
+                    var mask = material.GetTexture(property);
+                    if (mask && (mask.wrapModeU != path.WrapU(mask) || mask.wrapModeV != path.WrapV(mask)))
+                        alpha.Paths.Add(new SamplingPath { UvChannel = 0, Scale = path.Scale, Offset = path.Offset, Label = "Sunao shadow caster",
+                            Basis = path.Basis, Dependencies = path.Dependencies });
+                    return alpha;
+                }
+                case "_OcclusionMap": case "_ShadeMask": case "_LightMask": case "_RimLitMask":
                     return Path(material, TextureSemantics.Data, mainScale, mainOffset, true, TextureChannels.RGB, croppable);
                 case "_OutLineMask": return Path(material, TextureSemantics.Data, mainScale, mainOffset, false, TextureChannels.RGB);
                 case "_BumpMap":
@@ -71,7 +79,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 }
                 case "_EmissionMap": case "_EmissionMap2":
                 {
-                    // Emission animation/scrolling is one state for both maps: guard both, not just the first.
+                    // Emission animation/scrolling is one state for both maps: guard both.
                     if (Value(material, "_EmissionAnimation") > 0 ||
                         Value(material, "_EmissionScrX") != 0 || Value(material, "_EmissionScrY") != 0)
                         return Unsupported("Sunao emission animation or scrolling moves sampling over time; original retained.");
@@ -80,17 +88,20 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         croppable && scale == Vector2.one && offset == Vector2.zero, property);
                 }
             }
-            return Unsupported(property.IndexOf("MatCap", StringComparison.Ordinal) >= 0
+            var unsupported = Unsupported(property.IndexOf("MatCap", StringComparison.Ordinal) >= 0
                 ? "Matcaps are sampled by view-space normals; original retained."
                 : property.StartsWith("_Parallax", StringComparison.Ordinal) ? "Parallax emission is view-dependent; original retained."
                 : property == "_DecalTex" ? "Decals use their own placed, rotated and mirrored coordinates; original retained."
                 : "Unverified Sunao texture property; original retained.");
+            // SS_Reflection.cginc: the matcap reads view and normal directions, biased by a mask texel.
+            unsupported.ReadsNoOtherTransform = property == "_MatCap";
+            return unsupported;
         }
 
         private static float Value(Material material, string property) =>
             material.HasProperty(property) ? MaterialInputs.Float(material, property) : 0;
 
-        // borrowsMain: read through _MainTex's sampler; with no main texture assigned that is the default white (Repeat).
+        // borrowsMain: read through _MainTex's sampler; without a main texture that is the default white (Repeat).
         // croppable: the path is exactly uv0 * _MainTex_ST and the decal is off (class comment).
         private static SamplingDescription Path(Material material, TextureSemantics semantics, Vector2 scale, Vector2 offset, bool borrowsMain, TextureChannels channels,
             bool croppable = false, string ownTransform = null)

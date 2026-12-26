@@ -3,80 +3,64 @@ using System.Collections.Generic;
 using System.Linq;
 using UnityEditor;
 using UnityEngine;
-using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Replaces a PhysBone chain's end bones with its Endpoint Position, so the avatar has fewer transforms and the solver
-    // fewer real bones. An end bone only gives its parent a point to aim at; the endpoint is that same point, as a virtual
-    // bone at the same local position. VRC.Dynamics evaluates every curve at i / (deepest index + e - 1) and the radius at
-    // i / (deepest index + e), where e is 1 with an endpoint (VRCPhysBoneBase.CalcBoneRatio and CalcTransformRatio): removing a level and
-    // adding the endpoint leaves both ratios unchanged. A play mode test runs both chains side by side and compares them.
+    // Replaces a PhysBone chain's end bones with its Endpoint Position: fewer transforms, fewer real bones for the solver. An end bone only gives its
+    // parent a point to aim at; the endpoint is that point, as a virtual bone at the same local position. VRC.Dynamics evaluates curves at i /
+    // (deepest index + e - 1) and the radius at i / (deepest index + e), e = 1 with an endpoint (VRCPhysBoneBase.CalcBoneRatio, CalcTransformRatio):
+    // a level less plus the endpoint leaves both unchanged. A play mode test compares both chains.
     // A PhysBone qualifies when:
-    //  - it has no Endpoint Position yet, and is not under an Arclight Exclude component;
-    //  - every leaf of its chain (ignored branches left out) is an end bone: the only child of its parent, not the chain
-    //    root, active, with no component but its Transform, unit scale and identity rotation, no children, nothing
-    //    referencing, animating or skinning to it, and not a humanoid bone;
-    //  - all those end bones sit at exactly the same non-zero local position, which becomes the endpoint.
-    // Avatar Optimizer's version (ReplaceEndBoneWithEndpointPosition) was the model: it also skips overlapping chains, a set
-    // endpoint and a root outside the avatar, and notes that with stretch or squish the end bone's own transform can move,
-    // which matters only when something uses it. It accepts positions within 0.00001 and averages them; Arclight needs
-    // them equal. It allows end bones at forks under rules per Multi-Child Type; Arclight needs each to be an only child.
-    internal static class EndBoneReplacer
+    // - no Endpoint Position yet, not under an Arclight Exclude component;
+    // - every leaf of its chain (without ignored branches) is an end bone: its parent's only child, not the chain root, active, only a Transform,
+    //   unit scale, identity rotation, no children, nothing referencing, animating or skinning to it, not a humanoid bone or the first of several
+    //   objects sharing an animated path;
+    // - it has only one end, or nobody can ever grab or pose it. A grab names the bone by its place in the chain's list, which goes branch by branch:
+    //   without the first branch's end, the next branch's bones are numbered unlike on a version that keeps it (Quest), and players there could see
+    //   another branch pulled. A single end is last in the list;
+    // - all those end bones sit at exactly the same non-zero local position: the endpoint.
+    // Model: Avatar Optimizer's ReplaceEndBoneWithEndpointPosition. It also skips overlapping chains, a set endpoint and a root outside the avatar,
+    // and notes that with stretch or squish the end bone's transform can move, which matters only when something uses it. It averages positions
+    // within 0.00001 and allows end bones at forks under rules per Multi-Child Type; Arclight needs equal positions and only children.
+    internal sealed class EndBoneReplacer : Pass
     {
-        internal sealed class Result { public int PhysBones, Bones; }
-
-        internal static Result Run(AvatarAnalysis analysis)
+        internal override void Run(Edit edit)
         {
-            var result = new Result();
-            if (!analysis.Complete) return result;
-            // Bones a mesh is skinned to stay.
+            var analysis = edit.Avatar;
+            int count = 0, bones = 0;
             var kept = new HashSet<Transform>(analysis.Root.GetComponentsInChildren<SkinnedMeshRenderer>(true).SelectMany(r => r.bones).Where(b => b));
-            // Humanoid bones stay: the Animator maps them, and VRChat reads some of them itself.
-            kept.UnionWith(analysis.Root.GetComponentsInChildren<Animator>(true).Where(a => a.isHuman)
-                .SelectMany(a => Enumerable.Range(0, (int)HumanBodyBones.LastBone).Select(b => a.GetBoneTransform((HumanBodyBones)b))).Where(t => t));
-            var index = new PhysBoneIndex(analysis.Root);
-            var physBones = index.All;
-            // Chains that share a transform (nested or overlapping PhysBones) are left alone: removing one's end bones would
-            // change the other's chain.
+            kept.UnionWith(analysis.Humanoid);
+            kept.UnionWith(analysis.FirstNamesakes());
+            var physBones = analysis.PhysBones;
+            // Chains that share a transform (nested or overlapping PhysBones) are left alone: removing one's end bones changes the other's chain.
             var owners = new Dictionary<Transform, int>();
-            foreach (var t in physBones.SelectMany(p => index.Root(p).GetComponentsInChildren<Transform>(true)))
+            foreach (var t in physBones.All.SelectMany(physBones.Chain))
                 owners[t] = owners.TryGetValue(t, out int n) ? n + 1 : 1;
-            foreach (var physBone in physBones)
+            foreach (var physBone in physBones.All)
             {
                 if (Exclusions.Excluded(physBone)) continue;
-                var root = index.Root(physBone);
-                if (!root.IsChildOf(analysis.Root.transform) || root.GetComponentsInChildren<Transform>(true).Any(t => owners[t] > 1)) continue;
-                // An animation that writes the endpoint or the ignore list before the chain starts would see a different chain.
+                var root = physBones.Root(physBone);
+                if (!root.IsChildOf(analysis.Root.transform) || physBones.Chain(physBone).Any(t => owners[t] > 1)) continue;
+                // An animation that writes these before the chain starts would see a different chain.
                 if (analysis.IsAnimated(physBone, p => p.StartsWith("endpointPosition", StringComparison.Ordinal) ||
                     p.StartsWith("ignoreTransforms", StringComparison.Ordinal) || p.StartsWith("rootTransform", StringComparison.Ordinal))) continue;
                 using (var serialized = new SerializedObject(physBone))
                 {
                     var endpoint = serialized.FindProperty("endpointPosition");
-                    var ignoreList = serialized.FindProperty("ignoreTransforms");
-                    if (endpoint == null || ignoreList == null || !Same(endpoint.vector3Value, Vector3.zero)) continue;
-                    var ignored = new HashSet<Transform>(Enumerable.Range(0, ignoreList.arraySize)
-                        .Select(i => ignoreList.GetArrayElementAtIndex(i).objectReferenceValue as Transform).Where(t => t));
-                    var leaves = new List<Transform>();
-                    void Walk(Transform t)
-                    {
-                        var children = Enumerable.Range(0, t.childCount).Select(t.GetChild).Where(c => !ignored.Contains(c)).ToList();
-                        if (children.Count == 0) leaves.Add(t);
-                        foreach (var child in children) Walk(child);
-                    }
-                    Walk(root);
-                    if (leaves.Count == 0 || !leaves.All(leaf => EndBone(leaf, root, kept, analysis))) continue;
+                    if (endpoint == null || !Same(endpoint.vector3Value, Vector3.zero)) continue;
+                    var chain = new HashSet<Transform>(physBones.Simulated(physBone));
+                    var leaves = chain.Where(t => !t.Cast<Transform>().Any(chain.Contains)).ToList();
+                    if (leaves.Count > 1 && new[] { "allowGrabbing", "allowPosing" }.Any(p => serialized.FindProperty(p)?.enumValueIndex != 0 || analysis.IsAnimated(physBone, q => q == p))) continue;
+                    if (!leaves.All(leaf => EndBone(leaf, root, kept, analysis))) continue;
                     var position = leaves[0].localPosition;
                     if (Same(position, Vector3.zero) || leaves.Any(l => !Same(l.localPosition, position))) continue;
-                    endpoint.vector3Value = position;
-                    serialized.ApplyModifiedPropertiesWithoutUndo();
-                    foreach (var leaf in leaves) Object.DestroyImmediate(leaf.gameObject);
-                    result.PhysBones++;
-                    result.Bones += leaves.Count;
+                    edit.Write(physBone, now => now.FindProperty("endpointPosition").vector3Value = position);
+                    foreach (var leaf in leaves) edit.Remove(leaf.gameObject);
+                    count++;
+                    bones += leaves.Count;
                 }
             }
-            if (result.Bones > 0) analysis.RescanReferences();
-            return result;
+            if (bones > 0) edit.Say("Replaced " + OptimizationLog.Plural(bones, "PhysBone end bone") + " on " + OptimizationLog.Plural(count, "PhysBone") + " with their Endpoint Position (the same virtual end point).");
         }
 
         private static bool Same(Vector3 a, Vector3 b) => a.x.Equals(b.x) && a.y.Equals(b.y) && a.z.Equals(b.z);

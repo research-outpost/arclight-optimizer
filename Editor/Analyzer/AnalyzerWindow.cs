@@ -7,19 +7,18 @@ using UnityEngine.SceneManagement;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
 {
-    // Pick an avatar (or check every avatar in the open scenes), press Check, read the list. The avatar is only changed when you press
-    // a card's fix button, and that can be undone.
+    // Changes the avatar only through a card's fix button; undoable.
     internal sealed class AnalyzerWindow : EditorWindow
     {
         private GameObject avatar;
-        // The avatar the cards shown belong to (the field above can be changed without checking again).
+        // Avatar of the shown cards; the field above can change without a new check.
         private GameObject checkedAvatar;
         private bool checkedBuild, showIgnored;
         private List<Finding> findings;
-        private string checkedName, buildError, fixedNote;
+        private string checkedName, buildError, fixedNote, failed;
         private int syncedBits;
         private Vector2 scroll;
-        // Check all: one row per avatar in the open scenes.
+        // Check all: one row per avatar in the open scenes. Null Findings: the check failed, Error says why.
         private List<(GameObject Avatar, List<Finding> Findings, int Bits, string Error)> all;
         private readonly Dictionary<Severity, bool> open = new Dictionary<Severity, bool> { { Severity.Broken, true }, { Severity.WorthChecking, true }, { Severity.TidyUp, false } };
 
@@ -30,36 +29,52 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             { Severity.TidyUp, ("Tidy-up", "Harmless leftovers you can clean up.", new Color(.5f, .7f, .95f)) },
         };
 
-        // Remembered per computer: whether the uploaded version is checked too (on by default).
+        // Per computer: whether the uploaded version is checked too.
         private static bool IncludeBuild
         {
             get => EditorPrefs.GetBool("Arclight.Analyzer.IncludeBuild", true);
             set => EditorPrefs.SetBool("Arclight.Analyzer.IncludeBuild", value);
         }
 
-        // Off by default; remembered per computer.
+        // Per computer.
         internal static bool ReportOnUpload
         {
             get => EditorPrefs.GetBool("Arclight.Analyzer.ReportOnUpload", false);
             set => EditorPrefs.SetBool("Arclight.Analyzer.ReportOnUpload", value);
         }
 
-        // Findings the user marked as fine, per avatar, remembered per computer.
-        private static string IgnoreKey(GameObject avatar) => "Arclight.Analyzer.Ignored." + GlobalObjectId.GetGlobalObjectIdSlow(avatar);
+        // Findings marked as fine, per avatar and computer. In a never saved scene every object has the same empty ID: the list lasts until the
+        // editor closes.
+        private static bool HasId(GameObject avatar, out string key)
+        {
+            var id = GlobalObjectId.GetGlobalObjectIdSlow(avatar);
+            key = "Arclight.Analyzer.Ignored." + (id.identifierType == 0 ? avatar.GetInstanceID().ToString() : id.ToString());
+            return id.identifierType != 0;
+        }
         internal static HashSet<string> Ignored(GameObject avatar) =>
-            new HashSet<string>(EditorPrefs.GetString(IgnoreKey(avatar), "").Split('\n').Where(k => k.Length > 0));
-        // A card is ignored together with what it lists, so a later, different problem of the same kind shows again.
+            new HashSet<string>((HasId(avatar, out string key) ? EditorPrefs.GetString(key, "") : SessionState.GetString(key, "")).Split('\n').Where(k => k.Length > 0));
+        // From the scene avatar an upload's copy was made of: the only one of its name, else empty.
+        internal static HashSet<string> IgnoredOnOriginal(GameObject copy)
+        {
+            string name = copy.name.EndsWith("(Clone)", System.StringComparison.Ordinal) ? copy.name.Substring(0, copy.name.Length - "(Clone)".Length) : copy.name;
+            var originals = SceneAvatars().Where(a => a.name == name).ToList();
+            return originals.Count == 1 ? Ignored(originals[0]) : new HashSet<string>();
+        }
+        // Includes what the card lists, so a later, different problem of the same kind shows again.
         private static string IgnoreId(Finding f) => f.Key + "#" + Fnv(f.Identity ?? f.Detail ?? "");
         private static string Fnv(string s) { uint h = 2166136261; foreach (char c in s) h = (h ^ c) * 16777619; return h.ToString("x8"); }
-        private static bool IsIgnored(HashSet<string> set, Finding f) => set.Contains(IgnoreId(f)) || set.Contains(f.Key); // Bare keys: ignored before 1.2.2.
-        private static bool ChangedSinceIgnored(HashSet<string> set, Finding f) => !IsIgnored(set, f) && set.Any(k => k.StartsWith(f.Key + "#", System.StringComparison.Ordinal));
+        internal static bool IsIgnored(HashSet<string> set, Finding f) => set.Contains(IgnoreId(f)) || set.Contains(f.Key); // Bare keys: ignored before 1.2.2.
+        // This card's entry, whatever it listed then. By length: a key can hold a parameter's name, and that a "#".
+        private static bool IsEntryOf(string stored, Finding f) => stored == f.Key || stored.Length == f.Key.Length + 9 && stored.StartsWith(f.Key + "#", System.StringComparison.Ordinal);
+        private static bool ChangedSinceIgnored(HashSet<string> set, Finding f) => !IsIgnored(set, f) && set.Any(k => IsEntryOf(k, f));
 
-        private static void SetIgnored(GameObject avatar, string key, bool ignored)
+        internal static void SetIgnored(GameObject avatar, Finding finding, bool ignored)
         {
             var keys = Ignored(avatar);
-            keys.RemoveWhere(k => k == key.Split('#')[0] || k.StartsWith(key.Split('#')[0] + "#", System.StringComparison.Ordinal));
-            if (ignored) keys.Add(key); else keys.Remove(key);
-            EditorPrefs.SetString(IgnoreKey(avatar), string.Join("\n", keys));
+            keys.RemoveWhere(k => IsEntryOf(k, finding));
+            if (ignored) keys.Add(IgnoreId(finding));
+            string list = string.Join("\n", keys);
+            if (HasId(avatar, out string key)) EditorPrefs.SetString(key, list); else SessionState.SetString(key, list);
         }
 
         [MenuItem("Tools/Arclight/Analyzer")]
@@ -69,19 +84,18 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
 
         private void OnSelectionChange() { if (!avatar) { PickSelected(); Repaint(); } }
 
-        // The selected object's avatar (the nearest object above it with an avatar descriptor), when none is picked yet.
         private void PickSelected()
         {
             if (avatar || !Selection.activeGameObject) return;
             for (var t = Selection.activeGameObject.transform; t; t = t.parent)
-                if (AvatarAnalyzer.DescriptorOf(t.gameObject)) { avatar = t.gameObject; return; }
+                if (Descriptor.Of(t.gameObject)) { avatar = t.gameObject; return; }
         }
 
-        // Every avatar in the open scenes, active or not, including ones grouped under another object (but not an avatar inside an avatar).
+        // Active or not, also grouped under another object, but no avatar inside an avatar.
         private static List<GameObject> SceneAvatars() =>
             Enumerable.Range(0, SceneManager.sceneCount).Select(SceneManager.GetSceneAt).Where(s => s.isLoaded)
                 .SelectMany(s => s.GetRootGameObjects()).SelectMany(g => g.GetComponentsInChildren<Transform>(true)).Select(t => t.gameObject)
-                .Where(g => AvatarAnalyzer.DescriptorOf(g) && !(g.transform.parent && g.transform.parent.GetComponentsInParent<Transform>(true).Any(p => AvatarAnalyzer.DescriptorOf(p.gameObject))))
+                .Where(g => Descriptor.Of(g) && !(g.transform.parent && g.transform.parent.GetComponentsInParent<Transform>(true).Any(p => Descriptor.Of(p.gameObject))))
                 .ToList();
 
         private List<Fixes.Entry> history;
@@ -99,7 +113,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 "Before each upload, broken and worth-checking problems that upload tools can't fix are written to the console. The upload is never stopped."), ReportOnUpload);
             if (EditorGUI.EndChangeCheck()) { IncludeBuild = build; ReportOnUpload = report; }
 
-            bool valid = avatar && AvatarAnalyzer.DescriptorOf(avatar);
+            bool valid = avatar && Descriptor.Of(avatar);
             if (avatar && !valid) EditorGUILayout.HelpBox("Pick the avatar's root object (the one with the VRC Avatar Descriptor).", MessageType.Info);
             using (new EditorGUI.DisabledScope(EditorApplication.isPlayingOrWillChangePlaymode))
             using (new EditorGUILayout.HorizontalScope())
@@ -111,6 +125,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             if (EditorApplication.isPlayingOrWillChangePlaymode) EditorGUILayout.HelpBox("Leave Play Mode to check an avatar.", MessageType.Info);
 
             scroll = EditorGUILayout.BeginScrollView(scroll);
+            if (failed != null) EditorGUILayout.HelpBox(failed, MessageType.Error);
             if (all != null) DrawAll();
             if (findings != null) DrawFindings();
             DrawHistory();
@@ -119,7 +134,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
 
         private bool historyOpen;
 
-        // Every fix pressed, newest first; controller fixes can be restored from the backup taken just before them.
+        // Newest first; controller fixes can be restored from the backup taken just before them.
         private void DrawHistory()
         {
             if (History.Count == 0) return;
@@ -134,7 +149,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     bool restorable = Fixes.CanRestore(entry);
                     using (new EditorGUI.DisabledScope(!restorable))
                         if (GUILayout.Button(new GUIContent("Restore", restorable ? "Puts " + Fixes.Label(entry) + " back as before this fix."
-                            : "Not available: a scene fix (use Edit > Undo), or the backup or the file was moved or deleted."), GUILayout.Width(70)))
+                            : "Not available: a scene fix (use Edit > Undo), an import setting (change it back by hand), or the backup or the file was moved or deleted."), GUILayout.Width(70)))
                         {
                             if (Fixes.Restore(entry)) fixedNote = "Restored " + Fixes.Label(entry) + ".";
                             history = null;
@@ -160,12 +175,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 using (new EditorGUILayout.HorizontalScope(EditorStyles.helpBox))
                 {
                     var ignored = a ? Ignored(a) : new HashSet<string>();
-                    var shown = list.Where(f => !IsIgnored(ignored, f)).ToList();
+                    var shown = list?.Where(f => !IsIgnored(ignored, f)).ToList();
                     EditorGUILayout.LabelField((a ? a.name : "(removed)") + (a && !a.activeInHierarchy ? " (inactive)" : ""), EditorStyles.boldLabel, GUILayout.Width(200));
-                    EditorGUILayout.LabelField((shown.Count == 0 ? "No problems" :
+                    EditorGUILayout.LabelField(shown == null ? "Couldn't be checked: " + error : (shown.Count == 0 ? "No problems" :
                         string.Join(", ", Groups.Keys.Where(s => shown.Any(f => f.Severity == s)).Select(s => shown.Count(f => f.Severity == s) + " " + Groups[s].Name.ToLowerInvariant()))) +
                         " (" + bits + " synced bits)" + (error != null ? "; checked as it is only (the uploaded version failed to build)" : ""));
-                    using (new EditorGUI.DisabledScope(!a))
+                    using (new EditorGUI.DisabledScope(!a || list == null))
                         if (GUILayout.Button("View", GUILayout.Width(50)))
                         {
                             avatar = a; checkedAvatar = a; findings = list; syncedBits = bits; buildError = error; checkedName = a.name; fixedNote = null;
@@ -219,9 +234,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             { Severity.Broken, "console.erroricon.sml" }, { Severity.WorthChecking, "console.warnicon.sml" }, { Severity.TidyUp, "console.infoicon.sml" },
         };
 
-        // Icon, title and small buttons on one row; the detail below; "How to fix" folded away until wanted.
         private static GUIStyle cardStyle, detailStyle, fixStyle;
-        // Roomier cards: inner padding, a gap between cards, and a little extra line height for the text.
         private static GUIStyle CardStyle => cardStyle ?? (cardStyle = new GUIStyle(EditorStyles.helpBox) { padding = new RectOffset(10, 10, 8, 8), margin = new RectOffset(4, 4, 0, 8) });
         private static GUIStyle DetailStyle => detailStyle ?? (detailStyle = new GUIStyle(EditorStyles.wordWrappedLabel) { fontSize = 12, padding = new RectOffset(2, 2, 2, 2) });
         private static GUIStyle FixStyle => fixStyle ?? (fixStyle = new GUIStyle(EditorStyles.wordWrappedLabel) { fontSize = 11, padding = new RectOffset(14, 2, 2, 2) });
@@ -229,7 +242,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
         // Cards whose fix was pressed since the last check.
         private readonly HashSet<Finding> pressed = new HashSet<Finding>();
 
-        // The fix button's label for each card, worked out once per check (it looks at asset paths).
+        // Per card, worked out once per check (looks at asset paths).
         private readonly Dictionary<Finding, (string Label, System.Func<string> Apply)?> fixes = new Dictionary<Finding, (string, System.Func<string>)?>();
 
         private void Draw(Finding finding, bool isIgnored, bool changed)
@@ -240,7 +253,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     GUILayout.Label(EditorGUIUtility.IconContent(Icons[finding.Severity]), GUILayout.Width(18), GUILayout.Height(18));
-                    GUILayout.Label((pressed.Contains(finding) ? "(fix applied, check again) " : isIgnored ? "(ignored) " : changed ? "(changed since you ignored it) " : "") + finding.Title, TitleStyle, GUILayout.ExpandWidth(true));
+                    GUILayout.Label((pressed.Contains(finding) ? "(fix pressed, check again) " : isIgnored ? "(ignored) " : changed ? "(changed since you ignored it) " : "") + finding.Title, TitleStyle, GUILayout.ExpandWidth(true));
                     GUILayout.Space(6);
                     if (finding.Target && GUILayout.Button(new GUIContent(finding.Target is UnityEditor.Animations.AnimatorController ? "Open" : "Show", "Go to it."), EditorStyles.miniButtonLeft, GUILayout.Width(50))) Reveal(finding.Target);
                     bool fileFix = Fixes.Files(finding).Count > 0;
@@ -248,7 +261,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                         ? "Changes files (backed up first); Edit > Undo, or Restore in Fix history, reverts it." : "Changes the scene; Edit > Undo reverts it in this session.")),
                         EditorStyles.miniButtonMid, GUILayout.Width(60)))
                     {
-                        // A file another avatar also uses changes for that avatar too, so ask first.
+                        // A file another avatar uses changes for that avatar too: ask first.
                         var shared = Fixes.SharedWith(finding, checkedAvatar);
                         if (shared.Count == 0 || EditorUtility.DisplayDialog("Also changes another avatar",
                             "This fix edits " + string.Join(", ", Fixes.Files(finding).Select(System.IO.Path.GetFileName).Take(5)) + ", which " + string.Join(", ", shared.Take(5)) +
@@ -257,14 +270,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                             var current = Fixes.Recheck(finding, checkedAvatar);
                             fixedNote = current == null ? "That changed since you checked, so nothing was done."
                                 : Fixes.Apply(current, checkedAvatar ? checkedAvatar.name : checkedName);
-                            // The card stays, marked, until a check confirms it is gone: a fix can fail or leave part for you to do.
-                            pressed.Add(finding);
+                            // The card stays, marked, until a check confirms it is gone: a fix can fail or leave part to do.
+                            if (current != null) pressed.Add(finding);
                             history = null;
                         }
                         GUIUtility.ExitGUI();
                     }
                     if (checkedAvatar && GUILayout.Button(new GUIContent(isIgnored ? "Unignore" : "Ignore", "Hide this card for this avatar while what it lists stays the same."), EditorStyles.miniButtonRight, GUILayout.Width(60)))
-                        SetIgnored(checkedAvatar, isIgnored ? finding.Key : IgnoreId(finding), !isIgnored);
+                        SetIgnored(checkedAvatar, finding, !isIgnored);
                 }
                 GUILayout.Space(4);
                 if (finding.Where != null) EditorGUILayout.LabelField(finding.Where, EditorStyles.miniBoldLabel);
@@ -274,12 +287,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 bool isOpen = EditorGUILayout.Foldout(wasOpen, "How to fix", true);
                 if (isOpen != wasOpen) { if (isOpen) fixOpen.Add(finding.Key); else fixOpen.Remove(finding.Key); }
                 if (isOpen) GUILayout.Label((fix.HasValue ? "Press " + fix.Value.Label.Split(' ')[0] + " to do this for you (" +
-                    (Fixes.Files(finding).Count > 0 ? "files are backed up first" : "Edit > Undo reverts it") + "), or do it by hand: " : "") + finding.Fix, FixStyle);
+                    (Fixes.Files(finding).Count > 0 ? "files are backed up first" : finding.Data is Fixes.Streaming ? "untick Streaming Mipmaps in the import settings to revert" : "Edit > Undo reverts it") + "), or do it by hand: " : "") + finding.Fix, FixStyle);
             }
         }
 
-        // A controller opens in the Animator window (its Inspector shows almost nothing); a scene object is selected and framed in
-        // the Scene view; an asset (menu, Expression Parameters) is selected and highlighted in the Project window.
+        // Controller: Animator window (its Inspector shows almost nothing). Scene object: framed in the Scene view. Asset (menu, Expression
+        // Parameters): highlighted in the Project window.
         private static void Reveal(Object target)
         {
             Selection.activeObject = target;
@@ -299,11 +312,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
         }
 
         private List<Finding> Check(GameObject target, out string error, out int bits) =>
-            // Grouped by kind within each severity, so related cards sit together.
             AvatarAnalyzer.Run(target, checkedBuild, out error, out bits).OrderBy(f => f.Key, System.StringComparer.Ordinal).ToList();
 
         private void Run(GameObject target)
         {
+            failed = null;
+            findings = null; // Never another avatar's cards under this one's name.
             try
             {
                 checkedBuild = IncludeBuild;
@@ -316,6 +330,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 fixedNote = null;
                 scroll = Vector2.zero;
             }
+            catch (System.Exception e)
+            {
+                Debug.LogException(e);
+                failed = target.name + " couldn't be checked: " + e.GetBaseException().Message;
+            }
             finally { EditorUtility.ClearProgressBar(); }
         }
 
@@ -324,6 +343,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             var avatars = SceneAvatars();
             all = new List<(GameObject, List<Finding>, int, string)>();
             findings = null;
+            failed = null;
             fixes.Clear(); pressed.Clear();
             checkedBuild = IncludeBuild;
             try
@@ -331,8 +351,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 for (int i = 0; i < avatars.Count; i++)
                 {
                     if (EditorUtility.DisplayCancelableProgressBar("Arclight Analyzer", "Checking " + avatars[i].name + (checkedBuild ? " and a built copy" : "") + "...", (float)i / avatars.Count)) break;
-                    var list = Check(avatars[i], out string error, out int bits);
-                    all.Add((avatars[i], list, bits, error));
+                    try
+                    {
+                        var list = Check(avatars[i], out string error, out int bits);
+                        all.Add((avatars[i], list, bits, error));
+                    }
+                    catch (System.Exception e)
+                    {
+                        Debug.LogException(e);
+                        all.Add((avatars[i], null, 0, e.GetBaseException().Message));
+                    }
                 }
             }
             finally { EditorUtility.ClearProgressBar(); }

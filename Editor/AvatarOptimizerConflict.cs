@@ -7,9 +7,8 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Arclight does not run alongside Avatar Optimizer (AAO). NDMF has no way to declare one plugin
-    // incompatible with another, so an avatar carrying any AAO component gets a blocking build error instead, and no
-    // Arclight pass runs. AAO only processes avatars with its components, so having the package installed is fine.
+    // Arclight does not run alongside Avatar Optimizer (AAO). NDMF cannot declare plugins incompatible, so any AAO component on the avatar gives a
+    // blocking build error and no Arclight pass runs. The package alone is fine: AAO only processes avatars with its components.
     internal static class AvatarOptimizerConflict
     {
         private const string Key = "arclight.aao-conflict";
@@ -24,11 +23,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         private static readonly Localizer Localizer = new Localizer("en-US", () =>
             new List<(string, Func<string, string>)> { ("en-US", key => English.TryGetValue(key, out var value) ? value : null) });
 
-        // The first Avatar Optimizer component on the avatar, or null.
         internal static Component Find(GameObject root) => root.GetComponentsInChildren<Component>(true)
             .FirstOrDefault(c => c && (c.GetType().Namespace ?? "").StartsWith("Anatawa12.AvatarOptimizer", StringComparison.Ordinal));
 
-        // Reports the blocking error when the avatar carries Avatar Optimizer; true when it did.
         internal static bool Report(GameObject root)
         {
             var component = Find(root);

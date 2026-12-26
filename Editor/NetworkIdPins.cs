@@ -5,24 +5,32 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // VRChat syncs PhysBone grabbing and posing by network ID. The SDK numbers every network object (PhysBones on an
-    // avatar) that has no ID in order of their hierarchy paths, in its AssignAvatarNetworkIDs build callback (order -1024), which runs
-    // after NDMF's Optimizing phase (-1025). Removing a PhysBone there would shift the ID of every PhysBone after it, so an
-    // Arclight build would disagree with a build without Arclight, and a PC build could disagree with a Quest build whose
-    // passes removed different PhysBones. Before Arclight removes anything, the SDK's own routine runs once on the avatar
-    // as it stands, which gives every network object the ID it would get without Arclight; IDs already set are kept.
-    // This writes to the avatar descriptor, so it also covers objects under an Arclight Exclude component.
+    // VRChat syncs PhysBone grabbing and posing by network ID. The SDK numbers network objects (PhysBones on an avatar) without an ID in order of
+    // hierarchy path, in its AssignAvatarNetworkIDs callback (order -1024), after NDMF's Optimizing phase (-1025). Removing a PhysBone there would
+    // shift every later ID: builds with and without Arclight would disagree, and PC and Quest builds could when they removed different PhysBones. So
+    // the SDK's own routine runs once before anything is removed; IDs already set are kept.
+    // Writes to the avatar descriptor, so it also covers objects under an Arclight Exclude component.
     internal static class NetworkIdPins
     {
         private static readonly Type Assign = AppDomain.CurrentDomain.GetAssemblies()
             .Select(a => a.GetType("AssignAvatarNetworkIDs", false)).FirstOrDefault(t => t != null);
 
-        // False when the SDK routine is missing or reported a problem (the SDK reports it again at its own step).
-        internal static bool Pin(GameObject avatar)
+        // The routine replaces the stored ID with a new one, on every build and platform anew. Without Arclight the upload would stop there.
+        internal const string Refused = "You could: open VRChat SDK > Utilities > Network ID Import and Export Utility, choose this avatar and press Regenerate Scene IDs. " +
+            "A PhysBone ID saved on this avatar is not valid, so grabbing a PhysBone may not match between PC and Quest.";
+
+        // False when the SDK routine is missing or refuses a stored ID, which refused is told. It throws for that only after cleaning the list and
+        // numbering everything, so later passes can still run.
+        internal static bool Pin(GameObject avatar, Action<string> refused = null)
         {
             if (Assign == null) return false;
             var instance = Activator.CreateInstance(Assign);
-            return Assign.GetMethod("OnPreprocessAvatar", BindingFlags.Public | BindingFlags.Instance)?.Invoke(instance, new object[] { avatar }) is bool ok && ok;
+            try { return Assign.GetMethod("OnPreprocessAvatar", BindingFlags.Public | BindingFlags.Instance)?.Invoke(instance, new object[] { avatar }) is bool ok && ok; }
+            catch (TargetInvocationException e)
+            {
+                if (e.InnerException is ApplicationException) refused?.Invoke(Refused);
+                return false;
+            }
         }
     }
 }

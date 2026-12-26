@@ -7,84 +7,64 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // PhysBones that only move bones drawn by renderers inside one toggled object stop while that object is hidden.
-    // The object's m_IsActive curves are copied onto the PhysBone's m_Enabled in the same clips, and the PhysBone
-    // starts in the object's starting state, so the two always hold the same value (Write Defaults on or off, in any
-    // layer). While hidden, nothing the chain moves is drawn; when shown again the chain restarts from its rest pose
-    // instead of the pose it would have reached (an accepted difference). A PhysBone qualifies only when:
-    //  - it reports no parameter, is enabled, is the only PhysBone on its GameObject, is not animated itself, and does
-    //    not sit inside the object (where hiding the object already stops it);
-    //  - every transform it moves (below its root) carries no component but it and is referenced only by renderers
-    //    inside the object and by the PhysBone. A transform animation on a bone is allowed: what is drawn is the
-    //    renderer's business, and while the object is hidden the animation cannot show anything either way;
-    //  - the object (the lowest toggled ancestor of all those renderers) is toggled only by controller clips played from
-    //    an object above the PhysBone, by keys of 0 or 1 with flat or stepped tangents; both
-    //    paths must name exactly one object.
-    // With no such object, a chain drawn by one renderer whose own enabled flag is animated the same way follows that flag.
-    // Outfit bones are usually merged into the main armature, which is why their PhysBones keep running otherwise.
-    internal static class HiddenPhysBones
+    // Stops PhysBones that only move bones drawn by renderers inside one toggled object while that object is hidden: its m_IsActive curves are copied
+    // onto the PhysBone's m_Enabled in the same clips, and the PhysBone starts in the object's starting state, so both always hold the same value
+    // (Write Defaults on or off, any layer). Shown again, the chain restarts from its rest pose instead of the pose it would have reached (an
+    // accepted difference). A PhysBone qualifies only when:
+    // - Gravity and Gravity Falloff do not work together on it. Falloff compares with the down direction when the chain was first enabled, stored
+    //   once per load: first shown while the wearer leans, it could learn a wrong one. A precaution from reading the SDK, not seen in the client;
+    // - it reports no parameter, is enabled, is the only PhysBone on its GameObject, is not animated itself, and is not inside the object (hiding
+    //   that already stops it);
+    // - no particle system that can run while the object is hidden emits from one of those renderers (Unity emits from a hidden mesh too);
+    // - every transform it moves (below its root) carries no component but it and is referenced only by renderers inside the object and by the
+    //   PhysBone. A transform animation on a bone is allowed: while the object is hidden it cannot show anything;
+    // - the object (the lowest toggled ancestor of all those renderers) is toggled only by controller clips played from an object above the PhysBone,
+    //   by keys of 0 or 1 with flat or stepped tangents; both paths must name exactly one object.
+    // With no such object, a chain drawn by one renderer whose own enabled flag is animated the same way follows that flag. Needed because outfit
+    // bones are usually merged into the main armature, so hiding the outfit does not stop their PhysBones.
+    internal sealed class HiddenPhysBones : Pass
     {
-        internal sealed class Result { public int PhysBones, Objects; }
-
-        internal static Result Run(AvatarAnalysis analysis, AnimationRewriter rewriter)
+        internal override void Run(Edit edit)
         {
-            var result = new Result();
-            if (!analysis.Complete) return result;
-            // Fail closed with the parameter passes: an Udon gadget toggling a PhysBone with SetBehaviourEnabled is
-            // not visible to the animator-curve analysis, and writing m_Enabled curves would override the program.
-            if (ParameterCleaner.HasInvisibleReaders(analysis.Root)) return result;
-            var root = analysis.Root.transform;
-            var follow = new Dictionary<Object, List<Component>>();
-            foreach (var physBone in root.GetComponentsInChildren<Component>(true).Where(c => c && c.GetType().Name == "VRCPhysBone" && !Exclusions.Excluded(c)))
+            var avatar = edit.Avatar;
+            // Fail closed with the parameter passes: an Udon gadget toggling a PhysBone with SetBehaviourEnabled is invisible to the curve analysis,
+            // and m_Enabled curves would override it.
+            if (ParameterCleaner.HasInvisibleReaders(avatar.Root)) return;
+            int count = 0;
+            var toggles = new HashSet<Object>();
+            foreach (var physBone in avatar.PhysBones.All.Where(c => !Exclusions.Excluded(c)))
             {
-                var toggle = Toggle(physBone, analysis);
+                var toggle = Toggle(physBone, avatar);
                 if (toggle == null) continue;
-                if (!follow.TryGetValue(toggle, out var list)) follow[toggle] = list = new List<Component>();
-                list.Add(physBone);
+                foreach (var curve in avatar.BindingsOn(toggle, p => p == (toggle is GameObject ? "m_IsActive" : "m_Enabled")))
+                    edit.CopyCurve(curve, EditorCurveBinding.FloatCurve(AnimationUtility.CalculateTransformPath(physBone.transform, curve.Owner), physBone.GetType(), "m_Enabled"));
+                edit.Change(physBone, () => ((Behaviour)physBone).enabled = toggle is GameObject g ? g.activeSelf : ((Renderer)toggle).enabled);
+                toggles.Add(toggle);
+                count++;
             }
-            if (follow.Count == 0) return result;
-
-            var paths = new PathCache();
-            rewriter.Copy((owner, binding) =>
-            {
-                bool active = binding.type == typeof(GameObject) && binding.propertyName == "m_IsActive";
-                bool enabled = typeof(Renderer).IsAssignableFrom(binding.type) && binding.propertyName == "m_Enabled";
-                if (!active && !enabled) return null;
-                var target = paths.Single(owner, binding.path);
-                if (target == null) return null;
-                Object source = active ? (Object)target.gameObject : target.GetComponent(binding.type);
-                if (!source || !follow.TryGetValue(source, out var physBones)) return null;
-                return physBones.Select(p => EditorCurveBinding.FloatCurve(AnimationUtility.CalculateTransformPath(p.transform, owner), p.GetType(), "m_Enabled"));
-            });
-            foreach (var entry in follow)
-                foreach (var physBone in entry.Value)
-                    ((Behaviour)physBone).enabled = entry.Key is GameObject g ? g.activeSelf : ((Renderer)entry.Key).enabled;
-            result.Objects = follow.Count;
-            result.PhysBones = follow.Values.Sum(l => l.Count);
-            return result;
+            if (count > 0)
+                edit.Say("Turned off " + OptimizationLog.Plural(count, "PhysBone") + " while the " + OptimizationLog.Plural(toggles.Count, "object they move is", "objects they move are") +
+                    " hidden; a chain restarts from its rest pose when shown again.");
         }
 
-        // The object whose activeness the PhysBone can follow, or the one renderer whose own enabled flag it can follow, or null.
+        // The object whose activeness, or the one renderer whose enabled flag, the PhysBone can follow; or null.
         private static Object Toggle(Component physBone, AvatarAnalysis analysis)
         {
             if (!(physBone is Behaviour behaviour) || !behaviour.enabled || analysis.IsAnimated(physBone)) return null;
             if (physBone.GetComponents(physBone.GetType()).Length != 1) return null;
-            using (var serialized = new SerializedObject(physBone))
-                if (!string.IsNullOrEmpty(serialized.FindProperty("parameter")?.stringValue)) return null;
+            if (ParameterCleaner.WrittenPrefix(physBone) != null) return null;
+            using (var serialized = new SerializedObject(physBone)) // A clip that changes either field, or any other, is refused above.
+                if (serialized.FindProperty("gravity")?.floatValue != 0 && serialized.FindProperty("gravityFalloff")?.floatValue > 0) return null;
 
-            var start = UnusedObjectRemover.PhysBoneRoot(physBone);
             var renderers = new HashSet<Renderer>();
-            foreach (var t in start.GetComponentsInChildren<Transform>(true))
+            foreach (var t in analysis.PhysBones.Moved(physBone))
             {
-                if (t == start && !UnusedObjectRemover.RootMoves(physBone)) continue;
                 if (t.GetComponents<Component>().Any(c => c && !(c is Transform) && c != physBone)) return null;
-                // A bone's own active toggle (outfit bones merged into the armature keep the outfit's toggle) moves
-                // nothing and draws nothing by itself, so only its observers matter. A transform animation on the bone
-                // is harmless for the same reason: what is drawn is the renderer's business, and the chain restarts
-                // from rest when it is shown again (the accepted difference). An object curve is not harmless: a mesh
-                // or material swap would change what is drawn without the toggle reaching it.
+                // A bone's own active toggle (outfit bones merged into the armature keep the outfit's) moves and draws nothing, so only its observers
+                // matter. A transform animation is harmless too: the chain restarts from rest when shown again (the accepted difference). An object
+                // curve is not: a mesh or material swap would change what is drawn without the toggle reaching it.
                 if (analysis.IsAnimated(t.gameObject, p => p != "m_IsActive")) return null;
-                foreach (var c in analysis.ReferencesTo(t).Concat(analysis.ReferencesTo(t.gameObject).Where(c => c.GetType().Name != "VRCAvatarDescriptor"))) // Network IDs only name it.
+                foreach (var c in analysis.ReferencesTo(t).Concat(analysis.ReferencesTo(t.gameObject)))
                 {
                     if (c == physBone) continue;
                     if (!(c is Renderer renderer)) return null;
@@ -93,20 +73,20 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
             if (renderers.Count == 0) return null; // Nothing drawn: the bone cleaner's case.
 
+            var emitters = renderers.SelectMany(analysis.ReferencesTo).Where(c => c is ParticleSystem).ToList();
             var root = analysis.Root.transform;
             for (var t = renderers.First().transform; t && t != root; t = t.parent)
             {
                 if (!renderers.All(r => r.transform.IsChildOf(t)) || !analysis.IsAnimated(t.gameObject, p => p == "m_IsActive")) continue;
-                if (physBone.transform.IsChildOf(t)) return null;
+                if (physBone.transform.IsChildOf(t) || !emitters.All(e => e.transform.IsChildOf(t))) return null;
                 if (!Copyable(analysis.BindingsOn(t.gameObject, p => p == "m_IsActive"), physBone)) return null;
                 return t.gameObject;
             }
-            // No toggled object, but the one renderer drawing the chain is switched on and off itself (hand-made toggles often
-            // animate the renderer instead of its object): while it is off nothing the chain moves is drawn either.
-            // Several renderers count as one when their enabled flags always hold the same value: same starting state and the exact
-            // same curves in the same clips (the skinned merge's toggle signature).
+            // No toggled object, but the one renderer drawing the chain is itself switched (common in hand-made toggles): while it is off nothing the
+            // chain moves is drawn. Several renderers count as one when their enabled flags always agree: same starting state and the same curves in
+            // the same clips (the skinned merge's toggle signature).
             var first = renderers.First();
-            if (!renderers.All(r => analysis.IsAnimated(r, p => p == "m_Enabled"))) return null;
+            if (emitters.Count > 0 || !renderers.All(r => analysis.IsAnimated(r, p => p == "m_Enabled"))) return null;
             if (renderers.Count > 1)
             {
                 string signature = SkinnedMeshMerger.EnabledSignature(first, analysis);
@@ -115,12 +95,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return Copyable(analysis.BindingsOn(first, p => p == "m_Enabled"), physBone) ? first : null;
         }
 
-        // Every toggle curve must reach the copy unchanged: a unique path for the object (the copy skips ambiguous ones) and
-        // for the PhysBone (avatar masks filter neither curve; see MaskFilteringTests), and keys of 0 or 1 with flat or
-        // stepped tangents, so the value never leaves 0 to 1 (a finite slope can overshoot; values in between switch both at
-        // the same point, as a test checks).
+        // Every toggle curve must reach the copy unchanged: a unique path for the object (the copy skips ambiguous ones) and the PhysBone (avatar
+        // masks filter neither curve; see MaskFilteringTests), and keys of 0 or 1 with flat or stepped tangents, so the value stays in 0 to 1 (a
+        // finite slope can overshoot; values in between switch both at the same point, as a test checks).
         private static bool Copyable(IEnumerable<AvatarAnalysis.Binding> bindings, Component physBone) =>
-            !bindings.Any(b => b.Legacy || b.FloatCurve == null || !physBone.transform.IsChildOf(b.Owner) ||
+            !bindings.Any(b => b.Fixed || b.FloatCurve == null || !physBone.transform.IsChildOf(b.Owner) ||
                 AvatarAnalysis.ResolveSingle(b.Owner, b.Curve.path) == null ||
                 AvatarAnalysis.ResolveSingle(b.Owner, AnimationUtility.CalculateTransformPath(physBone.transform, b.Owner)) == null ||
                 b.FloatCurve.keys.Length == 0 || b.FloatCurve.keys.Any(k => k.value != 0 && k.value != 1 ||

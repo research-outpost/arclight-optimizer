@@ -1,27 +1,29 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using nadena.dev.ndmf;
 using UnityEditor;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Opt-in (Shrink Smooth Textures, PC only): halves a texture whose full resolution shows next to nothing its half resolution
-    // does not. The full-size mip level is dropped and the rest is kept byte for byte, so nothing is encoded again and the
-    // GPU picks the same level as before wherever it did not use the dropped one: only a close look can differ.
-    //  - The half-size level is scaled back up the way the GPU magnifies it (bilinear, in linear light for colour textures) and
-    //    compared with the full-size one. In every Patch x Patch part the mesh reads, the root mean square difference, taken
-    //    on the channel that differs most, must stay within Limit levels of 255: an average over the texture would hide one
-    //    soft edge. A texture whose lookups are unknown is compared everywhere.
-    //  - Repeated while the smaller level still passes against the original.
-    // Runs after the size cap, on the textures that ship. Left alone: whatever the size cap could not replace everywhere, the
-    // cap's exclusion list, menu icons, normal maps, point-filtered textures and formats TextureCompactor does not edit.
+    // Opt-in (Shrink Smooth Textures, PC only): halves a texture (down to 128 texels) whose full resolution shows next to nothing its half does not.
+    // Drops the full-size mip level and keeps the rest byte for byte: nothing is encoded again, and the GPU picks the same level as before wherever
+    // it did not use the dropped one. Only a close look can differ.
+    // - The half-size level, scaled up as the GPU magnifies it (bilinear, in linear light for colour textures), is compared with the full one. In
+    //   every Patch x Patch part the mesh reads, the root mean square difference on the channel that differs most must stay within Limit levels of
+    //   255: an average over the texture would hide one soft edge. Unknown lookups: compared everywhere.
+    // - Repeated while the smaller level still passes against the original.
+    // - A texture read at a given mip level (a blurred matcap) stays: with fewer levels the same number is a blurrier one.
+    // Runs after the size cap, on the textures that ship. Left alone: what the size cap could not replace everywhere, the cap's exclusion list, menu
+    // icons, normal maps, point-filtered textures, formats TextureCompactor does not edit.
     internal static class TextureShrinker
     {
-        internal sealed class Result { public int Textures, Materials, Unmeasured; public long Bytes, PixelsBefore, PixelsAfter; }
+        internal static Pass Step(BuildContext ctx, Action<Object, Object> register) => TexturePass.Copies(ctx, register, nameof(TextureShrinker), "Shrinking smooth textures",
+            "no texture was shrunk", .92f, "Shrink Smooth Textures", "Shrunk textures", s => s.ShrinkTextures, Copy, done =>
+                "Shrank " + OptimizationLog.Plural(done.Textures, "smooth texture") + " (" + (100 - 100 * done.PixelsAfter / Math.Max(1, done.PixelsBefore)) + "% fewer pixels).");
 
         internal static string Folder => AutomaticTextureOptimizer.CacheFolder + "/Shrunk";
         internal const string Marker = "ArclightShrunk:";
@@ -31,83 +33,53 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         private const int Patch = 32, Smallest = 128;
         private const float Limit = 4;
 
-        internal static Result Run(GameObject root, ScanResult scan, AvatarAnalysis analysis, Action<Object, Object> register, HashSet<Texture> excluded, OptimizationProgress progress = null)
+        // Null when half the size would show.
+        private static Texture2D Copy(TexturePass.Candidate from)
         {
-            var result = new Result();
-            if (!GeneratedTargetValidator.IsStandalone || !analysis.Complete) return result;
-            var icons = MenuIconMerger.Textures(root);
-            if (icons == null) return result; // The menu cannot be read, so an icon could be among the textures.
-            var groups = scan.Groups.Where(g => g.Source).ToDictionary(g => g.Source);
-            var coverage = new UvCoverageCache();
-            var copies = new Dictionary<Texture2D, Texture2D>();
-            var textures = TextureSizeCapPass.Replaceable(root, analysis, out var audited);
-            foreach (var texture in textures)
+            var source = from.Texture;
+            var excluded = from.Edit.Settings.KeepSize;
+            if (excluded != null && excluded.Contains(source)) return from.Keep(TextureSizeCapPass.Listed);
+            if (source.mipmapCount < 2 || source.filterMode == FilterMode.Point || !TextureCompactor.Eligible(source) || TextureCompactor.IsNormalMap(from.Uses)) return from.Keep(TexturePass.Unsuited);
+            if (from.Uses.Count == 0 || from.Uses.Any(u => MayReadGivenLevel(u, from.Edit.Avatar))) return from.Keep("its shader may need the full size");
+            var smallest = new Vector2Int(Smallest, Smallest); // An adapter may name a size below which its shader ignores the texture.
+            foreach (var use in from.Uses) smallest = Vector2Int.Max(smallest, use.Sampling.MinCropSize);
+            if (source.width >> 1 < smallest.x || source.height >> 1 < smallest.y) return from.Keep(TexturePass.Unsuited);
+            var copy = TexturePass.Make(from, Folder, Marker, "_shrunk.asset", Version, reach => string.Join("|", reach, source.width, source.height, smallest) + Between(from.Group, reach), (raw, sampled, refused, output, mark) =>
             {
-                progress?.CheckCancelled();
-                if (icons.Contains(texture) || excluded != null && excluded.Contains(texture) || texture.mipmapCount < 2 || texture.filterMode == FilterMode.Point || !TextureCompactor.Eligible(texture)) continue;
-                groups.TryGetValue(texture, out var group);
-                var smallest = new Vector2Int(Smallest, Smallest); // An adapter may name a size below which its shader ignores the texture.
-                if (group != null) foreach (var use in group.Uses) smallest = Vector2Int.Max(smallest, use.Sampling.MinCropSize);
-                // A texture that also stands for merged duplicates has uses its group may not list by this name; reach is unknown.
-                var copy = Make(texture, group != null && !scan.Duplicates.ContainsValue(texture) ? group : null, smallest, coverage);
-                if (!copy) continue;
-                copies[texture] = copy;
-                register(texture, copy);
-                result.Textures++;
-                result.PixelsBefore += (long)texture.width * texture.height;
-                result.PixelsAfter += (long)copy.width * copy.height;
-                // Smaller by construction, so an unmeasured copy is kept.
-                if (BundleSizeEstimator.TryMeasure(AssetDatabase.GetAssetPath(texture), out long before) && BundleSizeEstimator.TryMeasure(AssetDatabase.GetAssetPath(copy), out long after)) result.Bytes += before - after;
-                else result.Unmeasured++;
-            }
-            if (copies.Count > 0) result.Materials = TextureSizeCapPass.Repoint(root, audited, copies, register);
-            return result;
-        }
-
-        // The smaller copy (cached by everything it is made from), or null when half the size would show.
-        private static Texture2D Make(Texture2D source, TextureGroup group, Vector2Int smallest, UvCoverageCache coverage)
-        {
-            var raw = source.GetRawTextureData();
-            if (raw.Length == 0) return null;
-            string reach = null;
-            // An unknown lookup, or UVs past the analysis budget: every texel counts.
-            try { if (group != null && group.Warning == null && group.ActiveUses.Any()) reach = UvCoverageCache.CreateKey(group, source.width, source.height, 0, false, null); }
-            catch (InvalidOperationException) { }
-            string hash = FingerprintService.Hash(raw, System.Text.Encoding.UTF8.GetBytes(string.Join("|", Version, reach ?? "all", source.width, source.height, smallest,
-                source.graphicsFormat, source.mipmapCount, source.wrapModeU, source.wrapModeV, source.filterMode, source.anisoLevel, source.mipMapBias, source.streamingMipmaps, source.streamingMipmapsPriority)));
-            string kept = Version + ":" + hash;
-            if (NotUniform.Known(kept)) return null; // Did not pass before (the same memo as other refused textures).
-            string output = GeneratedFiles.OutputPath(Folder, GeneratedFiles.SafeName(source.name), hash, "_shrunk.asset");
-            if (output == null) return null;
-            AutomaticTextureOptimizer.EnsureFolder(Folder);
-            var copy = AssetDatabase.LoadAssetAtPath<Texture2D>(output);
-            if (!copy || AssetImporter.GetAtPath(output).userData != Marker + hash)
-            {
-                if (File.Exists(LongPath.For(output)) && !AssetDatabase.DeleteAsset(output)) return null;
-                bool[] sampled = null;
-                if (reach != null)
-                    try { UvCoverageRasterizer.Build(group, source.width, source.height, out sampled, coverage, null, pad: false); }
-                    catch (InvalidOperationException) { sampled = null; }
                 var mips = TextureCompactor.Decode(source, raw);
                 if (mips == null) return null;
                 int dropped = 0;
                 while (dropped + 1 < mips.Length && source.width >> (dropped + 1) >= smallest.x && source.height >> (dropped + 1) >= smallest.y &&
                     Reproduces(mips[0], source.width, source.height, mips[dropped + 1], dropped + 1, source.isDataSRGB, sampled)) dropped++;
-                if (dropped == 0) { NotUniform.Add(kept); return null; }
+                if (dropped == 0) { NotUniform.Add(refused); return null; }
                 int blockSize = (int)UnityEngine.Experimental.Rendering.GraphicsFormatUtility.GetBlockSize(source.graphicsFormat);
                 int skip = Enumerable.Range(0, dropped).Sum(level => (source.width >> level) / 4 * ((source.height >> level) / 4) * blockSize);
-                copy = TextureCompactor.Save(source, source.width >> dropped, source.height >> dropped, source.mipmapCount - dropped, raw.Skip(skip).ToArray(), output, Marker + hash);
-                if (!copy) return null;
-            }
-            CacheUsage.MarkUsed(output);
+                return TextureCompactor.Save(source, source.width >> dropped, source.height >> dropped, source.mipmapCount - dropped, raw.Skip(skip).ToArray(), output, mark);
+            });
+            if (!copy) return from.Keep("half the size would look different");
+            CacheUsage.MarkUsed(AssetDatabase.GetAssetPath(copy));
             SourceTexels.Derive(copy, source, levels => levels.Skip(source.mipmapCount - copy.mipmapCount).ToArray());
             return copy;
+        }
+
+        // Up to 1.9.1 a triangle thinner than a texel was compared at the texel it lies in, not at all it reads: only copies made for such triangles,
+        // and refusals, get another name.
+        private static string Between(TextureGroup group, string reach) => reach != "all" && UvCoverageRasterizer.HasThin(group) ? "|between" : "";
+
+        // Of lilToon's own textures only matcaps are read at a given level, their Blur setting (lil_common_frag.hlsl 1542 and 1610; every other
+        // explicit level there is 0). Elsewhere only a lookup an adapter describes is known to pick its level by distance.
+        private static bool MayReadGivenLevel(TextureUsageRecord use, AvatarAnalysis analysis)
+        {
+            if (!LilToonAdapter.Fields.ContainsKey(use.Property) || use.Sampling.AdapterId?.Contains(LilToonAdapter.Id) != true)
+                return (!use.Sampling.Supported || use.Sampling.UnsafeOverride) && !use.Sampling.NotSampled;
+            string blur = use.Property == "_MatCapTex" ? "_MatCapLod" : use.Property == "_MatCap2ndTex" ? "_MatCap2ndLod" : null;
+            return blur != null && use.Material.HasProperty(blur) && (use.Material.GetFloat(blur) != 0 || analysis.AnimatedMaterialProperties(use.Renderer).Contains(blur));
         }
 
         private static readonly float[] Linear = Enumerable.Range(0, 256).Select(i => Mathf.GammaToLinearSpace(i / 255f)).ToArray();
         private static readonly float[] Straight = Enumerable.Range(0, 256).Select(i => i / 255f).ToArray();
 
-        // Whether level small (1 / 2^level the size), magnified, matches the full-size texels in every patch.
+        // Level small (1 / 2^level the size), magnified, matches the full-size texels in every patch.
         internal static bool Reproduces(Color32[] full, int width, int height, Color32[] small, int level, bool srgb, bool[] sampled)
         {
             int w = width >> level, h = height >> level, scale = 1 << level;
@@ -123,7 +95,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         for (int x = column * Patch; x < (column + 1) * Patch; x++)
                         {
                             if (sampled != null && !sampled[y * width + x]) continue;
-                            // The texel centre in the small level's texels. The outer edge reads its own texel, not the wrapped one.
+                            // Texel centre in the small level's texels. The outer edge reads its own texel, not the wrapped one.
                             float u = (x + .5f) / scale - .5f, v = (y + .5f) / scale - .5f;
                             int x0 = (int)Math.Floor(u), y0 = (int)Math.Floor(v);
                             float fx = u - x0, fy = v - y0;

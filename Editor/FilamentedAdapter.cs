@@ -4,16 +4,15 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Silent's Filamented ("Silent/Filamented" and its Roughness, Specular and Cloth setups), audited 2026-11-16 on commit c60c974e
-    // (2026-06-23; UnityStandardInput, UnityStandardCore, UnityStandardShadow; meta and deferred are Unity Standard's own passes).
-    // TexCoords: texcoord.xy = uv0 * _MainTex_ST, texcoord.zw = uv[_UVSec] * _DetailAlbedoMap_ST (_UVSec 0-3; 2 and 3 only when
-    // the mesh has those channels, else uv1). Every texture has its own sampler.
-    //  - Main UV: _MainTex, _MetallicGlossMap, _SpecGlossMap, _BumpMap, _OcclusionMap, _EmissionMap, _DetailMask.
-    //  - Detail UV: _DetailAlbedoMap, _DetailNormalMap.
-    // _PARALLAXMAP offsets the main UV by a height lookup and _NORMALMAP_SHADOW marches the normal and height maps along the light
-    // direction, so those materials are retained. Bakery RNM maps and the DFG LUT are lightmap/lookup textures and are retained.
-    // Filamented has no releases or version label; this adapter covers the shader names above unaudited beyond that commit.
-    // Channels are kept and nothing is cropped.
+    // Silent's Filamented ("Silent/Filamented" and its Roughness, Specular and Cloth setups), audited 2026-11-16 on commit c60c974e (2026-06-23;
+    // UnityStandardInput, UnityStandardCore, UnityStandardShadow; meta and deferred are Unity Standard's own passes).
+    // TexCoords: texcoord.xy = uv0 * _MainTex_ST, texcoord.zw = uv[_UVSec] * _DetailAlbedoMap_ST (_UVSec 0-3; 2 and 3 only when the mesh has them,
+    // else uv1). Every texture has its own sampler.
+    // - Main UV: _MainTex, _MetallicGlossMap, _SpecGlossMap, _BumpMap, _OcclusionMap, _EmissionMap, _DetailMask.
+    // - Detail UV: _DetailAlbedoMap, _DetailNormalMap.
+    // Retained: materials with _PARALLAXMAP (offsets the main UV by a height lookup) or _NORMALMAP_SHADOW (marches the normal and height maps along
+    // the light direction); Bakery RNM maps and the DFG LUT (lightmap/lookup textures).
+    // No releases or version label: later commits of these shader names are covered unaudited. Channels are kept, nothing is cropped.
     internal sealed class FilamentedAdapter : ITextureSamplingAdapter
     {
         private const string Id = "filamented-c60c974e-v1";

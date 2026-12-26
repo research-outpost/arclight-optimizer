@@ -5,26 +5,21 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Mochie Standard, Standard Lite and Standard Mobile (StandardInput.cginc). Every texture is read through
-    // _DefaultSampler's sampler state. InitializeUVs builds each UV as
+    // Mochie Standard, Standard Lite and Standard Mobile (StandardInput.cginc). All read through _DefaultSampler's sampler state. InitializeUVs:
     // ScaleOffsetRotateScrollUV(uv[set], ST, rotation, scroll) = rotate(uv) * ST.xy + ST.zw + frac(time * scroll):
-    //  - uv0.xy (_UVMain*, _MainTex_ST): base colour, normal, metallic, roughness, occlusion, packed and emission maps.
-    //  - _DetailMask, _EmissionMask and _AlphaMask use their own set, rotation, scroll and ST.
-    // Only mesh UV sets with no rotation or scroll are modeled. Stochastic, triplanar, supersampled and parallax
-    // sampling move or widen lookups, so those materials are retained.
-    //  - uv0.zw (_UVDetail*, _DetailMainTex_ST) through _DefaultDetailSampler: the detail maps (SampleDetailTexture). Standard
-    //    2.13's shadow pass also reads the detail packed map at uv0.xy (2.14.1 reads uv0.zw), so that map unions both.
-    // Audited on Standard 2.13 and 2.14.1 (Mochie Unity Shaders 1.77.1), channels also on 2.14.2 (1.78); the shader names do not
-    // tell them apart, so every rule holds for all of them. Support is gated on the inspector's version label (see VersionLabel):
-    // only 2.13 and 2.14.x are described; older releases and an unreadable label retain every texture.
-    // Crop basis (TextureCropper): audited on Standard 2.14.2 (Mochie Unity Shaders 1.78.0); every 2.14.x release is accepted
-    // (owner decision, 2026-11-13: 2.14.0, 2.14.1 and other 2.14 patch releases are supported unaudited). The release is read from the shader's
-    // own inspector, Mochie.StandardEditor's versionLabel ("v2.14.2"), since the shader names never tell Standard releases apart and
-    // _MochieMaterialVersion exists only from 2.14.2 (17800); when that class or field is missing or renamed, no texture gets a basis (fails closed).
-    // Every path above is exactly uv * ST with
-    // rotation and scroll refused, and the ST is read elsewhere only by triplanar and parallax (refused above) and alpha mip
-    // rescaling, which reads _MainTex_TexelSize/_AlphaMask_TexelSize (CutoutAlpha, _ALPHATEST_ON only), so a cutout material
-    // with _MipMapRescaling on keeps every texture.
+    // - uv0.xy (_UVMain*, _MainTex_ST): base colour, normal, metallic, roughness, occlusion, packed and emission maps.
+    // - _DetailMask, _EmissionMask, _AlphaMask: own set, rotation, scroll and ST.
+    // - uv0.zw (_UVDetail*, _DetailMainTex_ST) through _DefaultDetailSampler: detail maps (SampleDetailTexture). Standard 2.13's shadow pass also
+    //   reads the detail packed map at uv0.xy (2.14.1 reads uv0.zw), so that map unions both.
+    // Modeled: mesh UV sets without rotation or scroll. Stochastic, triplanar, supersampled and parallax sampling move or widen lookups: retained.
+    // Audited on Standard 2.13 and 2.14.1 (Mochie Unity Shaders 1.77.1), channels also on 2.14.2 (1.78); shader names do not tell them apart, so
+    // every rule holds for all. Gated on the inspector's version label (see VersionLabel): only 2.13 and 2.14.x; older releases and an unreadable
+    // label retain every texture.
+    // Crop basis (TextureCropper): audited on 2.14.2 (Mochie Unity Shaders 1.78.0); every 2.14.x is accepted (owner decision, 2026-11-13: 2.14.0,
+    // 2.14.1 and other 2.14 patch releases unaudited). Release read from Mochie.StandardEditor's versionLabel ("v2.14.2"): _MochieMaterialVersion
+    // exists only from 2.14.2 (17800). Class or field missing or renamed: no basis (fails closed). Every path above is exactly uv * ST. The ST is
+    // read elsewhere only by triplanar and parallax (refused above) and alpha mip rescaling, which reads _MainTex_TexelSize/_AlphaMask_TexelSize
+    // (CutoutAlpha, _ALPHATEST_ON only): a cutout material with _MipMapRescaling on keeps every texture.
     internal sealed class MochieStandardAdapter : ITextureSamplingAdapter
     {
         private const string Id = "mochie-standard-v1";
@@ -45,9 +40,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             { "_DetailRoughnessMap", TextureSemantics.Data }, { "_DetailOcclusionMap", TextureSemantics.Data }, { "_DetailPackedMap", TextureSemantics.Data }
         };
 
-        // StandardInput.cginc (2.13 and 2.14.1): metallic .g in the surface and .r in the shadow pass (a float taking a float4);
-        // roughness and occlusion .g; emission reaches only .rgb (lighting and meta); the packed map is read at the metallic,
-        // roughness and occlusion channels (its height channel only with parallax, which is retained).
+        // StandardInput.cginc (2.13, 2.14.1): metallic .g in the surface, .r in the shadow pass (a float taking a float4); roughness and occlusion
+        // .g; emission only .rgb (lighting and meta); packed map at the metallic, roughness and occlusion channels (height only with parallax,
+        // retained).
         private static TextureChannels PrimaryChannels(Material material, string property)
         {
             switch (property)
@@ -61,8 +56,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
 
-        // IS_TRANSPARENT (StandardDefines.cginc) gates every main alpha read: the surface, shadow and picking passes. With
-        // _AlphaSource 1 (alpha mask) or 2 (vertex colour) the alpha is replaced before use, except in Standard Mobile.
+        // IS_TRANSPARENT (StandardDefines.cginc) gates every main alpha read (surface, shadow, picking). _AlphaSource 1 (alpha mask) or 2 (vertex
+        // colour) replaces the alpha before use, except in Standard Mobile.
         private static bool MainReadsAlpha(Material material)
         {
             if (ShaderAdapterRegistry.FallbackReadsAlpha(material)) return true;
@@ -72,9 +67,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return material.shader.name == "Mochie/Standard Mobile" || (source != 1 && source != 2);
         }
 
-        // Detail maps: base colour RGB, scalar maps R (the float4 is truncated); alpha only as BlendColorsAlpha /
-        // BlendScalarsAlpha's "Alpha" blend weight (blend type 1, an int cast of the float). The packed map is read at its own alpha too under that blend (2.14.2), and at
-        // the three selected channels in both the surface and the shadow pass.
+        // Detail maps: base colour RGB, scalar maps R (float4 truncated); alpha only as the "Alpha" blend weight of BlendColorsAlpha /
+        // BlendScalarsAlpha (blend type 1, an int cast of the float). The packed map is read at the three selected channels in surface and shadow
+        // pass, and at its alpha too under that blend (2.14.2).
         private static TextureChannels DetailChannels(Material material, string property)
         {
             switch (property)
@@ -83,8 +78,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 case "_DetailMetallicMap": return TextureChannels.R | BlendAlpha(material, "_DetailMetallicBlend");
                 case "_DetailRoughnessMap": return TextureChannels.R | BlendAlpha(material, "_DetailRoughnessBlend");
                 case "_DetailOcclusionMap": return TextureChannels.R | BlendAlpha(material, "_DetailOcclusionBlend");
-                // 2.14.2 blends each packed channel with BlendScalarsAlpha(..., detailPackedMap.a), so the Alpha blend (1)
-                // on any of the three reads the packed map's alpha too (surface and shadow pass).
+                // 2.14.2 blends each packed channel with BlendScalarsAlpha(..., detailPackedMap.a): Alpha blend (1) on any of the three also reads
+                // the map's alpha (surface and shadow pass).
                 case "_DetailPackedMap": return Channel(material, "_DetailMetallicChannel") | Channel(material, "_DetailRoughnessChannel") | Channel(material, "_DetailOcclusionChannel") |
                     BlendAlpha(material, "_DetailMetallicBlend") | BlendAlpha(material, "_DetailRoughnessBlend") | BlendAlpha(material, "_DetailOcclusionBlend");
                 default: return TextureChannels.All;
@@ -104,6 +99,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             { "_EmissionMask", ("_UVEmissionMask", "_EmissionMaskChannel") },
             { "_AlphaMask", ("_UVAlphaMask", "_AlphaMaskChannel") }
         };
+
+        // Assigned by the inspector to every material; none read at a texture's tiling/offset (2.13 and 2.14 sources): sampler swatches at a
+        // constant, _DFG by view angle and roughness, _WindNoiseTex by world position, _NoiseTexSSR by screen position, rain maps at raw UV *
+        // _RainScale (their one use of _MainTex_ST is under _PARALLAX_ON, refused above).
+        private static readonly HashSet<string> DefaultSlots = new HashSet<string>(StringComparer.Ordinal)
+            { "_DefaultSampler", "_DefaultDetailSampler", "_DFG", "_WindNoiseTex", "_NoiseTexSSR", "_RainSheet", "_DropletMask" };
 
         public bool Matches(Material material) => material.shader && Array.IndexOf(Shaders, material.shader.name) >= 0;
 
@@ -134,7 +135,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 detailPath.Paths.AddRange(shadowPath.Paths);
                 return detailPath;
             }
-            return Unsupported("Unverified Mochie Standard texture property; original retained.");
+            var unsupported = Unsupported("Unverified Mochie Standard texture property; original retained.");
+            unsupported.ReadsNoOtherTransform = DefaultSlots.Contains(property);
+            return unsupported;
         }
 
         private static SamplingDescription Path(Material material, TextureSemantics semantics, TextureChannels channels, string uv, string stProperty,
@@ -148,7 +151,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             var sampler = material.HasProperty(samplerProperty) ? material.GetTexture(samplerProperty) : null;
             bool croppable = CropAudited() && (!material.IsKeywordEnabled("_ALPHATEST_ON") ||
                 material.HasProperty("_MipMapRescaling") && MaterialInputs.Float(material, "_MipMapRescaling") == 0);
-            // Cropping this family is proven on PC builds only (ShaderAdapterRegistry.CropBasisAllowed).
+            // Cropping is proven on PC builds only (ShaderAdapterRegistry.CropBasisAllowed).
             bool basis = croppable && ShaderAdapterRegistry.CropBasisAllowed;
             return new SamplingDescription { AdapterId = Id, Supported = true, Semantics = semantics, Channels = channels,
                 CropReason = !CropAudited() ? "Mochie Standard cropping covers 2.14 only, and Mochie's version label could not be read as a 2.14 release"
@@ -159,8 +162,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     Label = "Mochie " + uv + " UV", Basis = basis ? stProperty : null, Dependencies = basis ? new[] { stProperty } : null } } };
         }
 
-        // Mochie's inspector label ("v2.14.2"), read once per domain; null when Mochie.StandardEditor or its versionLabel field is
-        // missing, renamed or unconstructible.
+        // Mochie's inspector label ("v2.14.2"), read once per domain; null: Mochie.StandardEditor or versionLabel missing, renamed or
+        // unconstructible.
         private static bool labelRead;
         private static string versionLabel;
         private static string VersionLabel()
@@ -180,16 +183,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return versionLabel;
         }
 
-        // The audited releases: Standard 2.13 and 2.14.x (2.14.0 may label itself "v2.14"). Older releases (2.7-2.11.1 in the past
-        // year) and an unreadable label are retained (fails closed).
+        // Audited: Standard 2.13 and 2.14.x (2.14.0 may label itself "v2.14"). Older (2.7-2.11.1 in the past year) and unreadable labels are retained
+        // (fails closed).
         internal static bool IsSupportedLabel(string label) => label != null && System.Text.RegularExpressions.Regex.IsMatch(label, @"\Av2\.1[34](\.\d+)?\z");
-        // A Standard 2.14.x release, the line the crop basis covers (class comment).
+        // Standard 2.14.x, the line the crop basis covers (class comment).
         internal static bool IsCropLabel(string label) => label != null && System.Text.RegularExpressions.Regex.IsMatch(label, @"\Av2\.14(\.\d+)?\z");
         internal static bool CropAudited() => IsCropLabel(VersionLabel());
 
         private static TextureChannels Channel(Material material, string property)
         {
-            // A missing selector float reads as 0 (channel R), claiming a too-narrow set; widen like Orels does.
+            // A missing selector float reads as 0 (channel R), too narrow; widen like Orels does.
             if (!material.HasProperty(property)) return TextureChannels.All;
             float value = MaterialInputs.Float(material, property);
             return value == 0 ? TextureChannels.R : value == 1 ? TextureChannels.G : value == 2 ? TextureChannels.B

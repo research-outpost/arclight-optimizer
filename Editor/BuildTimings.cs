@@ -5,9 +5,8 @@ using System.Linq;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Wall-clock time per Arclight step on one avatar build, for the report's timing line. Measures only; changes nothing.
-    // Step(name) ends the running step and starts the next, so every moment between two Step calls belongs to one step.
-    // Analysis rebuilds and controller commits are also totalled on their own (that time is inside the steps too).
+    // Wall-clock time per step of one avatar build, for the report. Step(name) ends the running step and starts the next: every moment between two
+    // calls belongs to one step. Analysis rebuilds and controller commits are also totalled on their own (that time is inside the steps too).
     internal sealed class BuildTimings
     {
         internal static BuildTimings Current;
@@ -21,7 +20,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         internal static void Step(string name) => Current?.Start(name);
 
-        // The step running now, for an error to name; null outside a timed build.
+        // For an error to name; null outside a timed build.
         internal static string Running => Current?.running;
 
         private void Start(string name)
@@ -44,7 +43,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             finally { add(timings, timings.watch.Elapsed.TotalSeconds - from); }
         }
 
-        // The slowest steps first, then the totals; null when nothing was timed.
+        // Slowest steps first, then the totals; null when nothing was timed.
         internal string Summary()
         {
             Start(null);

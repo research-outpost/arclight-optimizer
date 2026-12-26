@@ -10,3 +10,7 @@ desktop.ini
 
 # Local release builds
 /build/
+
+# Output of the fast tests
+/Tests/Fast~/obj/
+/Tests/Fast~/bin/

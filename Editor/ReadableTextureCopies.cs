@@ -8,40 +8,34 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Read/Write-off build copies of readable source textures the texture pass keeps as they are (no changes needed, no
-    // saving, or skipped by a safety check). A readable texture ships a CPU copy that every viewer holds in RAM and that
-    // nothing on an avatar reads (see TextureSafety.DropReadable); generated replacements already lose it. Here the kept
-    // source's file is copied byte for byte into the cache with the source's importer metadata and only Read/Write turned
-    // off, so the imported texture is the same texture without the CPU copy. The authoring asset is never edited.
+    // Read/Write-off copies of readable source textures the texture pass keeps (no changes needed, no saving, or skipped by a safety check). A
+    // readable texture ships a CPU copy that every viewer holds in RAM and nothing on an avatar reads (see TextureSafety.DropReadable); generated
+    // replacements already lose it. File and importer metadata are copied into the cache with only Read/Write off; the authoring asset is never
+    // edited.
     // Eligibility (all checked; anything else keeps the source):
-    //  - a main-asset Texture2D with a TextureImporter, Read/Write on, in a format the optimizer reads (PNG, PSD, TGA...);
-    //  - every holder on the avatar is a material slot the substitution rewrites: no excluded renderer (Arclight Exclude),
-    //    no particle/trail/line renderer, no other component or asset it references (controllers, particle shapes), and no
-    //    animated material or texture swap. Otherwise the readable original would ship next to the copy. The expressions
-    //    menu may hold it: MenuIconMerger runs later and points the icon at the copy;
-    //  - the animation could be inspected, and the avatar carries no Udon program or d4rk Fighting Actions (the same
-    //    fail-closed stand-down as every "nothing reads this" pass);
-    //  - the copy's file hash equals the source's, its importer settings equal the source's apart from Read/Write, and
-    //    its imported format, size, mip count and raw texture data equal the source's. A copy that fails is deleted.
-    // Serialized reads fail closed: a component or asset that cannot be read keeps every source (the pass makes no copy
-    // for that avatar).
+    // - main-asset Texture2D with a TextureImporter, Read/Write on, in a format the optimizer reads (PNG, PSD, TGA...);
+    // - every holder on the avatar is a material slot the substitution rewrites: no excluded renderer (Arclight Exclude), no particle/trail/line
+    //   renderer, no other component or asset it references (controllers, particle shapes), no animated material or texture swap. Otherwise the
+    //   readable original would ship next to the copy. The expressions menu may hold it: MenuIconMerger runs later and points the icon at the copy;
+    // - the animation could be inspected;
+    // - file hash, importer settings (apart from Read/Write), imported format, size, mip count and raw texture data equal the source's. A copy that
+    //   fails is deleted.
+    // Serialized reads fail closed: a component or asset that cannot be read keeps every source.
     internal static class ReadableTextureCopies
     {
         internal const string UserData = "AvatarTextureOptimizer:readable-drop";
         private const long MaximumBytes = 128L * 1024 * 1024;
 
-        // Source -> copy for each eligible kept texture. A texture whose copy cannot be made or proven keeps its source.
+        // A texture whose copy cannot be made or proven keeps its source.
         internal static Dictionary<Texture, Texture> Prepare(GameObject root, ScanResult scan, TextureOptimizationManifest selected, string folder)
         {
             var copies = new Dictionary<Texture, Texture>();
             if (!root || scan == null) return copies;
             if (!GeneratedTargetValidator.IsStandalone && EditorUserBuildSettings.activeBuildTarget != BuildTarget.Android) return copies;
-            // Fail closed: animated holders cannot be listed when the animation could not be inspected.
+            // Fail closed: animated holders cannot be listed.
             if (scan.Animation == null || scan.Animation.Uninspectable) return copies;
             var candidates = scan.Groups.Where(group => Eligible(group, selected, folder)).ToList();
             if (candidates.Count == 0) return copies;
-            // Fail closed with the parameter passes: an Udon program or d4rk Fighting Actions is a reader this scan cannot see.
-            if (ParameterCleaner.HasInvisibleReaders(root)) return copies;
             HashSet<Texture> held;
             try { held = HeldElsewhere(root, scan.Animation); }
             catch (Exception e) when (!(e is OperationCanceledException)) { return copies; } // Unreadable holder: keep every source.
@@ -77,14 +71,13 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (!(AssetImporter.GetAtPath(path) is TextureImporter importer) || !importer.isReadable ||
                 importer.textureShape != TextureImporterShape.Texture2D) return false;
             if (selected && selected.mappings.Any(m => m.source == source)) return false; // A generated replacement already drops it.
-            // An excluded renderer keeps its materials, and an animated swap may keep the original object: either would
-            // ship the readable source next to its copy.
+            // An excluded renderer keeps its materials, and an animated swap may keep the original: either would ship the readable source next to its
+            // copy.
             return group.Uses.Count > 0 && group.Uses.All(use => use.Renderer && !Exclusions.Excluded(use.Renderer) && !use.FromAnimation);
         }
 
-        // Every texture something other than a rewritten material slot can hold: components other than non-excluded mesh
-        // and skinned mesh renderers (with every asset they reference, followed through its dependencies), and every
-        // material or texture an animation can assign.
+        // Textures something other than a rewritten material slot can hold: components other than non-excluded mesh and skinned mesh renderers (with
+        // every asset they reference, through its dependencies), and every material or texture an animation can assign.
         private static HashSet<Texture> HeldElsewhere(GameObject root, AnimationSnapshot animation)
         {
             var held = new HashSet<Texture>();
@@ -93,21 +86,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             {
                 if (!value || !visited.Add(value)) return;
                 if (value is Mesh || value is MonoScript || value is Shader || value is AudioClip || value is Avatar) return;
-                // Scene objects are visited as components of the avatar; only assets are followed.
+                // Scene objects are visited as the avatar's components; only assets are followed.
                 if ((value is GameObject || value is Component) && !EditorUtility.IsPersistent(value)) return;
                 foreach (var dependency in EditorUtility.CollectDependencies(new[] { value }))
                     if (dependency is Texture texture && texture) held.Add(texture);
             }
             foreach (var component in root.GetComponentsInChildren<Component>(true))
             {
-                if (!component || component is Transform) continue;
+                if (!component || component is Transform || component is AvatarTextureOptimizer) continue; // Its lists only name textures.
                 if ((component is MeshRenderer || component is SkinnedMeshRenderer) && !Exclusions.Excluded(component)) continue;
-                using (var serialized = new SerializedObject(component))
-                {
-                    var iterator = serialized.GetIterator();
-                    while (iterator.Next(true))
-                        if (iterator.propertyType == SerializedPropertyType.ObjectReference && iterator.propertyPath != "expressionsMenu") Hold(iterator.objectReferenceValue);
-                }
+                foreach (var field in References.In(component)) if (field.propertyPath != "expressionsMenu") Hold(field.objectReferenceValue);
             }
             foreach (var state in animation.Renderers.Values)
             {
@@ -145,13 +133,13 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     if (entry.lastUsedDay != CacheCleanup.Today) { entry.lastUsedDay = CacheCleanup.Today; EditorUtility.SetDirty(cache); }
                     return entry.copy;
                 }
-                // Never memoize a failure: the entry goes, its file is left to the cache cleanup, and a new copy is made.
+                // Never memoize a failure: drop the entry, leave its file to the cache cleanup, make a new copy.
                 cache.readableDrops.RemoveAll(e => e.sourceId == id && e.recipeHash == recipe);
                 EditorUtility.SetDirty(cache);
             }
 
             string meta = WithoutReadable(GenerationCoordinator.CopiedImporterMeta(path + ".meta", UserData));
-            if (meta == null) return null; // Unexpected .meta layout: keep the source (fail closed).
+            if (meta == null) return null; // Unexpected .meta layout: fail closed.
             folder = TextureSafety.ValidateFolder(folder);
             string outPath = GenerationCoordinator.OutputPath(folder, source.name, recipe);
             outPath = outPath.Substring(0, outPath.Length - ".png".Length) + Path.GetExtension(path).ToLowerInvariant();
@@ -198,8 +186,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
 
-        // The copied importer metadata with Read/Write off. Exactly one "isReadable: 1" line is expected (the importer of a
-        // readable texture); any other layout returns null, which keeps the source.
+        // Null unless there is exactly one "isReadable: 1" line (as a readable texture's importer has), which keeps the source.
         internal static string WithoutReadable(string meta)
         {
             if (meta == null) return null;
@@ -216,9 +203,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return found == 1 ? string.Join(newline, lines) : null;
         }
 
-        // Whether the copy is the source texture without its CPU copy: identical file bytes, importer settings that differ
-        // only in Read/Write, and the same imported texture. rawData also compares the imported texture data (when the copy
-        // is made); an empty array is an imported-state edge, never a match.
+        // Identical file bytes, importer settings that differ only in Read/Write, same imported texture. rawData also compares the imported texture
+        // data (when the copy is made); an empty array is an imported-state edge, never a match.
         private static bool Same(Texture2D source, TextureImporter sourceImporter, Texture2D copy, TextureImporter copyImporter, string sourceHash, string copyPath, bool rawData)
         {
             if (!copy || !copyImporter || copyImporter.userData != UserData || copyImporter.isReadable || copy.isReadable) return false;

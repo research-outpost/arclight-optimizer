@@ -11,7 +11,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer
         public List<GeneratedTextureMapping> mappings = new List<GeneratedTextureMapping>();
         public List<UnchangedTextureAnalysis> unchangedTextures = new List<UnchangedTextureAnalysis>();
         public List<NonBeneficialTextureAnalysis> nonBeneficialTextures = new List<NonBeneficialTextureAnalysis>();
-        // Read/Write-off byte copies of readable sources that were kept as they are (see ReadableTextureCopies).
+        // Read/Write-off byte copies of readable sources that were kept (see ReadableTextureCopies).
         public List<ReadableDropCopy> readableDrops = new List<ReadableDropCopy>();
     }
 
@@ -35,10 +35,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer
         public int lastUsedDay; // UTC days since 1970 of the last build that used this entry; 0 = unknown.
         // Set when the texture was retained for a reason fixed by its recipe (see RetainedException); empty for "no pixel changes".
         public string retainedReason;
-        // Whether the compressed size could be estimated when this was recorded. A "no pixel changes" found without it (Play Mode,
-        // or a record older than this field) may have missed a smaller format alone, so an upload that can estimate checks it again.
-        // True when it was recorded where estimates were possible. Without a measurement that means the estimate failed: the
-        // entry is then kept until its source can be measured, so a lasting failure does not re-run every analysis every build.
+        // True when recorded where the compressed size could be estimated. A "no pixel changes" found without it (Play Mode, or a record older than
+        // this field) may have missed a smaller format alone: an upload that can estimate checks it again. True without a measurement means the
+        // estimate failed: kept until its source can be measured, or a lasting failure would re-run every analysis every build.
         public bool estimateAttempted;
         public bool estimated;
     }
@@ -56,8 +55,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer
         public bool compressedEstimate;
         // See UnchangedTextureAnalysis.estimateAttempted.
         public bool estimateAttempted;
-        // Set when the byte pair cannot be quoted honestly (a flattened source compared without an estimate);
-        // null means the standard Explain() wording applies. Old cache entries deserialize it as null.
+        // Set when the byte pair cannot be quoted honestly (a flattened source compared without an estimate); null means the standard Explain()
+        // wording applies, also in old cache entries.
         public string explanation;
     }
 
@@ -73,7 +72,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer
         public string outputImporterHash;
         public int width;
         public int height;
-        public int padding; // Radius in imported Unity pixels, before conversion to source PNG texels.
+        public int padding; // In imported Unity pixels, before conversion to source PNG texels.
         public int preservedPixels;
         public bool repairedPadding;
         // False for mappings created before report metadata was saved; their default colour/radii are unknown.
@@ -83,14 +82,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer
         public Color32 background;
         public bool standaloneValidated;
         public bool androidValidated;
-        // Estimated compressed bundle bytes of the source and replacement texture when generated (active build
-        // target); 0 for mappings made under the PNG file-size rule, whose validity is still judged by that rule.
+        // Estimated compressed bundle bytes of source and replacement when generated (active build target); 0 for mappings made under the PNG
+        // file-size rule, whose validity is still judged by that rule.
         public long compressedSourceBytes;
         public long compressedReplacementBytes;
         // See UnchangedTextureAnalysis.estimateAttempted.
         public bool estimateAttempted;
-        // Standalone format the replacement was given because its shaders never read the dropped channels
-        // (UnityEditor.TextureImporterFormat value); 0 when it keeps the source's import settings unchanged.
+        // Standalone format the replacement was given because its shaders never read the dropped channels (UnityEditor.TextureImporterFormat value);
+        // 0 when it keeps the source's import settings.
         public int standaloneFormat;
     }
 }

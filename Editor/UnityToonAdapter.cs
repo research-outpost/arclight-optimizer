@@ -7,16 +7,15 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
     // Unity Toon Shader (com.unity.toonshader, "Toon/Toon"), built-in pipeline subshader, audited 2026-11-16 on 0.16.1-preview
     // (BuiltIn/UCTS_DoubleShadeWithFeather, UCTS_ShadingGradeMap, UCTS_Outline, UCTS_ShadowCaster). Every pass sets Set_UV0 = uv0:
-    //  - uv0 * _MainTex_ST: _MainTex (own sampler), _1st_ShadeMap and _2nd_ShadeMap (main sampler), _ClippingMask (also at its
-    //    own ST in the outline pass, so both paths are kept).
-    //  - uv0 * own ST, own sampler (or the main sampler for the normal map): _NormalMap, _Set_1st_ShadePosition,
-    //    _Set_2nd_ShadePosition, _HighColor_Tex, _Set_HighColorMask, _Set_RimLightMask, _Set_MatcapMask, _OutlineTex, and in the
-    //    outline vertex stage _Outline_Sampler and _BakedNormal (tex2Dlod level 0). _ShadingGradeMap reads level _BlurLevelSGM,
-    //    so it is described only at level 0. _Emissive_Tex reads uv0 * own ST unless _EMISSIVE_ANIMATION scrolls, rotates or
-    //    switches it to view coordinates.
-    // Matcaps (and their rotated normal map) and the angel ring are view-dependent and retained; the HDRP/URP-only maps are
-    // never read by the built-in subshader and are left to the stale/unverified path. Channels are kept and nothing is cropped.
-    // Toon/Toon (Tessellation) builds from other sources and is not covered. Gated on the package version 0.16.x.
+    // - uv0 * _MainTex_ST: _MainTex, _ClippingMask (own samplers), _1st_ShadeMap, _2nd_ShadeMap (main sampler). The outline pass reads _ClippingMask
+    //   at its own ST: both paths kept.
+    // - uv0 * own ST, own sampler (normal map: or the main sampler): _NormalMap, _Set_1st_ShadePosition, _Set_2nd_ShadePosition, _HighColor_Tex,
+    //   _Set_HighColorMask, _Set_RimLightMask, _Set_MatcapMask, _OutlineTex, and in the outline vertex stage _Outline_Sampler and _BakedNormal
+    //   (tex2Dlod level 0). _ShadingGradeMap reads level _BlurLevelSGM: described only at level 0. _Emissive_Tex: unless _EMISSIVE_ANIMATION scrolls,
+    //   rotates or switches it to view coordinates.
+    // Matcaps (and their rotated normal map) and the angel ring are view-dependent: retained. HDRP/URP-only maps are never read here and go the
+    // stale/unverified path. Channels kept, nothing cropped. Toon/Toon (Tessellation) builds from other sources: not covered. Gated on package
+    // version 0.16.x.
     internal sealed class UnityToonAdapter : ITextureSamplingAdapter
     {
         private const string Id = "unity-toon-0.16-v1";
@@ -41,7 +40,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             var main = material.GetTexture("_MainTex");
             if (MainTransform.Contains(property))
             {
-                var paths = new List<SamplingPath> { Path(material, "_MainTex", property == "_MainTex" ? null : main, property != "_MainTex") };
+                bool borrowed = property != "_MainTex" && property != "_ClippingMask";
+                var paths = new List<SamplingPath> { Path(material, "_MainTex", borrowed ? main : null, borrowed) };
                 if (property == "_ClippingMask") paths.Add(Path(material, "_ClippingMask", null, false));
                 return Result(property, paths);
             }

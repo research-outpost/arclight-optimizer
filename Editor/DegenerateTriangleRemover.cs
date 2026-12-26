@@ -9,50 +9,42 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Removes triangles that can never cover a pixel, in any pose or blend shape state:
-    //  - two corners use the same vertex index;
-    //  - two corners use different vertices that are identical in every input the vertex shader gets (position,
-    //    normal, tangent, colour, every UV, bone weights and every blend shape frame delta), so they land on the same
-    //    point whatever the deformation.
-    // Triangles that are only flat in the bind pose are kept. Vertices are never touched, so vertex numbering stays.
-    // Only meshes whose every material (including animation swaps) has no tessellation or geometry stage, which could
-    // turn a flat triangle into visible geometry, and does not read SV_PrimitiveID, which removal would renumber.
-    internal static class DegenerateTriangleRemover
+    // Removes triangles that can never cover a pixel, in any pose or blend shape state: two corners share a vertex index, or use vertices identical
+    // in every vertex shader input (position, normal, tangent, colour, every UV, bone weights, every blend shape frame delta), so they land on the
+    // same point whatever the deformation.
+    // Triangles only flat in the bind pose stay. Vertices are never touched: numbering stays. Every material (animation swaps included) must have no
+    // tessellation or geometry stage (could turn a flat triangle visible) and must not read SV_PrimitiveID (removal renumbers).
+    internal sealed class DegenerateTriangleRemover : Pass
     {
         internal sealed class Result { public int Meshes, Triangles; }
 
-        // eligible: when given, only meshes it accepts are rebuilt (after d4rk's merge: meshes in this build's own containers).
-        internal static Result Run(AvatarAnalysis analysis, Action<Object, Object> register, Func<Mesh, bool> eligible = null)
+        internal Action<Edit, Result> Tell = (edit, done) => edit.Say("Removed " + OptimizationLog.Plural(done.Triangles, "triangle") + " that can never cover a pixel from " +
+            OptimizationLog.Plural(done.Meshes, "mesh", "meshes") + ".");
+
+        internal override void Run(Edit edit)
         {
-            var result = new Result();
-            if (!analysis.Complete) return result;
-            // Plane tests and rebuilds read the vertex positions; Cloth builds its constraints from the triangles.
-            foreach (var group in MeshUsers.Rebuildable(analysis, eligible))
+            var done = new Result();
+            foreach (var users in edit.Meshes(Tie.MeshSwap | Tie.PropertyBlock))
             {
-                var mesh = group.Key;
+                var mesh = users.Key;
                 var keep = Survivors(mesh);
                 int removed = Enumerable.Range(0, mesh.subMeshCount).Sum(s => keep[s] == null ? 0 : (int)(mesh.GetIndexCount(s) - keep[s].Length) / 3);
                 if (removed == 0) continue;
-                // The shader proofs compile variants, so they run only for meshes that have a triangle to remove.
-                if (group.Any(r => r.sharedMaterials.Concat(analysis.SwappedMaterials(r)).Any(m => !TriangleCountInvisible(m)) || SkinnedMeshMerger.ReadsVertexId(r, analysis))) continue;
-
-                var copy = Object.Instantiate(mesh);
-                copy.name = mesh.name;
-                for (int s = 0; s < mesh.subMeshCount; s++)
-                    if (keep[s] != null) copy.SetIndices(keep[s], MeshTopology.Triangles, s, false, (int)mesh.GetBaseVertex(s));
-                copy.bounds = mesh.bounds;
-                register(mesh, copy);
-                MeshUsers.Assign(group, copy);
-                result.Meshes++;
-                result.Triangles += removed;
+                // The shader proofs compile variants: run them only for meshes with a triangle to remove.
+                if (users.Any(r => edit.Avatar.ShownMaterials(r).Any(m => !TriangleCountInvisible(m)) || SkinnedMeshMerger.ReadsVertexId(r, edit.Avatar))) continue;
+                edit.Draw(users, MeshCopy.Edited(mesh, copy =>
+                {
+                    for (int s = 0; s < mesh.subMeshCount; s++)
+                        if (keep[s] != null) copy.SetIndices(keep[s], MeshTopology.Triangles, s, false, (int)mesh.GetBaseVertex(s));
+                }));
+                done.Meshes++;
+                done.Triangles += removed;
             }
-            return result;
+            if (done.Meshes > 0) Tell(edit, done);
         }
 
-        // Each submesh's indices (relative to its base vertex) without its never-visible triangles; null for a submesh that is
-        // not triangles. A triangle is never visible when two of its corners are one vertex, or two vertices identical in
-        // everything a vertex shader gets (Vertices plus every blend shape delta). Blend shape frames are read one at a time,
-        // and only compared for the vertex pairs that are identical in everything else, so memory stays one frame.
+        // Per submesh the indices (relative to its base vertex) without never-visible triangles; null when not triangles. Blend shape frames are read
+        // one at a time and compared only for vertex pairs identical in all else: memory stays one frame.
         internal static int[][] Survivors(Mesh mesh)
         {
             int submeshes = mesh.subMeshCount;
@@ -82,18 +74,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             {
                 var equal = new bool[pairs.Count];
                 for (int i = 0; i < equal.Length; i++) equal[i] = true;
-                int count = mesh.vertexCount;
-                Vector3[] dv = new Vector3[count], dn = new Vector3[count], dt = new Vector3[count];
-                for (int shape = 0; shape < mesh.blendShapeCount; shape++)
-                    for (int frame = 0; frame < mesh.GetBlendShapeFrameCount(shape); frame++)
+                foreach (var (_, _, dv, dn, dt) in MeshCopy.Frames(mesh))
+                    for (int i = 0; i < equal.Length; i++)
                     {
-                        mesh.GetBlendShapeFrameVertices(shape, frame, dv, dn, dt);
-                        for (int i = 0; i < equal.Length; i++)
-                        {
-                            if (!equal[i]) continue;
-                            int a = pairs[i].A, b = pairs[i].B;
-                            equal[i] = dv[a].Equals(dv[b]) && dn[a].Equals(dn[b]) && dt[a].Equals(dt[b]);
-                        }
+                        if (!equal[i]) continue;
+                        int a = pairs[i].A, b = pairs[i].B;
+                        equal[i] = dv[a].Equals(dv[b]) && dn[a].Equals(dn[b]) && dt[a].Equals(dt[b]);
                     }
                 for (int i = 0; i < equal.Length; i++)
                     if (equal[i]) flat[pairs[i].Submesh][pairs[i].Triangle] = true;
@@ -111,8 +97,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return result;
         }
 
-        // Exact comparison of everything a vertex shader can get for two vertices except blend shape deltas (Equals, not
-        // Unity's approximate ==); Survivors compares the deltas a frame at a time.
+        // Exact comparison (Equals, not Unity's approximate ==) of all vertex shader inputs except blend shape deltas, which Survivors compares a
+        // frame at a time.
         private sealed class Vertices
         {
             private readonly Mesh mesh;
@@ -141,9 +127,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 {
                     var counts = perVertex.ToArray();
                     var weights = mesh.GetAllBoneWeights().ToArray();
+                    var stored = mesh.boneWeights;
                     var start = new int[counts.Length];
                     for (int v = 1; v < counts.Length; v++) start[v] = start[v - 1] + counts[v - 1];
-                    channels.Add((a, b) => counts[a] == counts[b] && Enumerable.Range(0, counts[a]).All(i =>
+                    channels.Add((a, b) => counts[a] == counts[b] && StoredWeights.Same(stored[a], stored[b]) && Enumerable.Range(0, counts[a]).All(i =>
                         weights[start[a] + i].boneIndex == weights[start[b] + i].boneIndex && weights[start[a] + i].weight.Equals(weights[start[b] + i].weight)));
                 }
                 return channels;
@@ -154,45 +141,24 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         private static readonly ShaderType[] TriangleStages = { ShaderType.Vertex, ShaderType.Fragment };
         private static readonly VRChatMobileAdapter MobileShaders = new VRChatMobileAdapter();
 
-        // Whether removing never-visible triangles cannot change what this material draws: no hull, domain or geometry
-        // stage in any pass, and no stage that reads SV_PrimitiveID.
+        // Whether removing never-visible triangles cannot change what this material draws: no hull, domain or geometry stage, no stage reading
+        // SV_PrimitiveID.
         internal static bool TriangleCountInvisible(Material material)
         {
             if (!material) return true;
             if (!material.shader || SkinnedMeshMerger.Broken(material.shader)) return false;
+            // Audited lilToon entries have only vertex and fragment stages, and nothing in lilToon reads SV_PrimitiveID. Compiling them to ask would
+            // always fail: some variants made here are none that Unity builds.
+            if (VertexStreamStripper.IsAuditedLilToonShader(material.shader, out _)) return true;
             // As in SkinnedMeshMerger.ReadsVertexId: on Android only VRChat's pinned mobile shaders are trusted to the Direct3D answer.
             if (VertexStreamStripper.Android && !MobileShaders.Matches(material)) return false;
             string key = VertexStreamStripper.CacheKey(material);
             if (Safe.TryGetValue(key, out bool cached)) return cached;
-            string fact = ShaderFacts.Key(material, "d3d", "no-hull-domain-geometry|" + string.Join(",", TriangleStages) + "|SV_PrimitiveID|global-variants");
+            if (VertexStreamStripper.BorrowsShadow(material.shader)) return Safe[key] = false;
+            string fact = ShaderFacts.Key(material, "d3d", "no-hull-domain-geometry|" + string.Join(",", TriangleStages) + "|SV_PrimitiveID|" + VertexStreamStripper.CompileTables);
             if (ShaderFacts.TryGet("triangles", fact, out string known)) return Safe[key] = known == "1";
-            bool clean = true;
-            bool safe = true;
-            try
-            {
-                var sub = ShaderUtil.GetShaderData(material.shader).ActiveSubshader;
-                // Every variant a world's or the lighting's global keywords can pick, not only the material's own.
-                var sets = VertexStreamStripper.VariantSets(material.shader, ref clean);
-                for (int p = 0; p < sub.PassCount && safe; p++)
-                {
-                    var pass = sub.GetPass(p);
-                    if (pass.HasShaderStage(ShaderType.Hull) || pass.HasShaderStage(ShaderType.Domain) || pass.HasShaderStage(ShaderType.Geometry)) { safe = false; break; }
-                    foreach (var stage in TriangleStages)
-                    {
-                        if (!pass.HasShaderStage(stage)) continue;
-                        foreach (var extra in sets)
-                        {
-                            var info = pass.CompileVariant(stage, material.shaderKeywords.Concat(extra).ToArray(), ShaderCompilerPlatform.D3D, BuildTarget.StandaloneWindows64);
-                            if (!info.Success) clean = false; // Cautious, but possibly a one-off compiler failure: not kept on disk.
-                            if (!info.Success || DxbcInputs.Has(info.ShaderData, "SV_PrimitiveID")) { safe = false; break; }
-                        }
-                        if (!safe) break;
-                    }
-                }
-            }
-            catch (Exception) { safe = false; clean = false; }
-            // As in SkinnedMeshMerger.ReadsVertexId: clear an error the compile recorded (Broken() returned for an earlier one).
-            finally { if (ShaderUtil.ShaderHasError(material.shader)) ShaderUtil.ClearShaderMessages(material.shader); }
+            bool safe = !CompiledShader.Reads(material, TriangleStages, pass => true,
+                pass => pass.HasShaderStage(ShaderType.Hull) || pass.HasShaderStage(ShaderType.Domain) || pass.HasShaderStage(ShaderType.Geometry), out bool clean, "SV_PrimitiveID");
             if (clean) ShaderFacts.Put("triangles", fact, safe ? "1" : "0");
             return Safe[key] = safe;
         }

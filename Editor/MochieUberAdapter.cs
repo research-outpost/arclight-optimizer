@@ -5,23 +5,23 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Mochie Uber and Uber (Outline), audited 2026-11-16 on Uber v1.35.2 (Mochie Unity Shaders 1.78: USPass, USFunctions, USBRDF,
-    // USLighting). Every texture is read at a mesh UV built in the vertex stage or from i.rawUV (raw uv0):
-    //  - i.uv.xy = Rotate2D(uv0 * _MainTex_ST + time * _MainTexScroll, _MainTexRot): base colour, normal, metallic, specular/gloss,
-    //    smoothness, occlusion, AO tint, packed map, mirror texture, scatter and thickness maps, the four packed masks, and every
-    //    separate mask unless _MASK_TRANSFORMS_ON gives it its own transform (below). The base colour is also read at raw uv0 in
-    //    the vertex stage (a NaN guard multiplied by _NaNLmao = 0), which the main path's coverage already holds for unrotated UVs.
-    //  - i.uv.zw = uv0 * _EmissionMap_ST + time * _EmissScroll: _EmissionMap. _EmissionMap2: rawUV * own ST + time * _EmissScroll2.
-    //  - i.uv2.xy = Rotate2D(uv[_UVSec] * _DetailAlbedoMap_ST + time * _DetailScroll, _DetailRot): the five detail maps.
-    //  - i.uv2.zw = uv0 * _RimTex_ST + time * _RimScroll (forward) or uv0 * _OutlineTex_ST + time * _OutlineScroll (outline pass).
-    //  - With _MASK_TRANSFORMS_ON each separate mask also reads rawUV * its own ST + time * its scroll (both paths are kept, as
-    //    packed masking and filtering still read some masks at i.uv.xy). _RefractionDissolveMask always reads its own transform.
-    //    _PulseMask's own transform names _EmissPulseMask_ST, which has no property, so it is retained when transforms are on.
-    //  - Raw uv0: _DetailShadowMap, _CubeBlendMask, _NearClipMask, _IridescenceMask, the vertex rounding/expansion masks and the
-    //    outline thickness mask (also own ST + scroll with mask transforms); raw uv0 * own ST: _AlphaMask, _MainTex2, _BCNoiseTex,
-    //    and the matcap normal maps (+ scroll).
-    // UV distortion and parallax add offsets to i.uv*, so those materials are retained. Matcaps, ramps, flipbooks, cubemaps,
-    // screen grabs and AudioLink textures are retained. Channels are not narrowed and nothing is cropped.
+    // Mochie Uber and Uber (Outline), audited 2026-11-16 on Uber v1.35.2 (Mochie Unity Shaders 1.78: USPass, USFunctions, USBRDF, USLighting). Every
+    // texture is read at a mesh UV built in the vertex stage or from i.rawUV (raw uv0):
+    // - i.uv.xy = Rotate2D(uv0 * _MainTex_ST + time * _MainTexScroll, _MainTexRot): base colour, normal, metallic, specular/gloss, smoothness,
+    //   occlusion, AO tint, packed map, mirror texture, scatter and thickness maps, the four packed masks, every separate mask unless
+    //   _MASK_TRANSFORMS_ON gives it its own transform (below). Base colour also at raw uv0 in the vertex stage (NaN guard multiplied by _NaNLmao =
+    //   0), already held by the main path's coverage for unrotated UVs.
+    // - i.uv.zw = uv0 * _EmissionMap_ST + time * _EmissScroll: _EmissionMap. _EmissionMap2: (rawUV + offset + time * _EmissScroll2) * tiling.
+    // - i.uv2.xy = Rotate2D(uv[_UVSec] * _DetailAlbedoMap_ST + time * _DetailScroll, _DetailRot): the five detail maps.
+    // - i.uv2.zw = uv0 * _RimTex_ST + time * _RimScroll (forward) or uv0 * _OutlineTex_ST + time * _OutlineScroll (outline pass).
+    // - With _MASK_TRANSFORMS_ON each separate mask also reads rawUV * own ST + time * its scroll (both paths kept: packed masking and filtering
+    //   still read some at i.uv.xy). _RefractionDissolveMask always reads its own transform. _PulseMask's names _EmissPulseMask_ST, which has no
+    //   property: retained when transforms are on.
+    // - Raw uv0: _DetailShadowMap, _CubeBlendMask, _NearClipMask, _IridescenceMask, vertex rounding/expansion masks, outline thickness mask (also own
+    //   ST + scroll with mask transforms); raw uv0 * own ST: _AlphaMask, _MainTex2, _BCNoiseTex, matcap normal maps (+ scroll). Uber v1.35 reads
+    //   _MatcapNormal0 for the second matcap too, at _MatcapNormal1's transform.
+    // Retained: materials with UV distortion or parallax (offsets added to i.uv*); matcaps, ramps, flipbooks, cubemaps, screen grabs, AudioLink
+    // textures. Channels are not narrowed, nothing is cropped.
     internal sealed class MochieUberAdapter : ITextureSamplingAdapter
     {
         private const string Id = "mochie-uber-1.35-v1";
@@ -89,8 +89,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     return Still(material, "_EmissScroll") ? Result(property, new List<SamplingPath> { Transformed(material, 0, "_EmissionMap", "Mochie emission UV") }, null, false)
                         : Unsupported("Mochie emission scrolling moves sampling; original retained.");
                 case "_EmissionMap2":
-                    return Still(material, "_EmissScroll2") ? Result(property, new List<SamplingPath> { Transformed(material, 0, "_EmissionMap2", "Mochie emission 2 UV") }, null, false)
-                        : Unsupported("Mochie emission scrolling moves sampling; original retained.");
+                {
+                    if (!Still(material, "_EmissScroll2")) return Unsupported("Mochie emission scrolling moves sampling; original retained.");
+                    var emission = Transformed(material, 0, "_EmissionMap2", "Mochie emission 2 UV");
+                    emission.Offset = Vector2.Scale(emission.Scale, emission.Offset);
+                    return Result(property, new List<SamplingPath> { emission }, null, false);
+                }
                 case "_RimTex":
                     return Still(material, "_RimScroll") ? Result(property, new List<SamplingPath> { Transformed(material, 0, "_RimTex", "Mochie rim UV") }, material.GetTexture("_MainTex"), true)
                         : Unsupported("Mochie rim scrolling moves sampling; original retained.");
@@ -119,8 +123,15 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 case "_MatcapNormal0": case "_MatcapNormal1":
                 {
                     var own = OwnPath(material, property, property + "Scroll");
-                    return own == null ? Unsupported(property + "Scroll moves sampling over time; original retained.")
-                        : Result(property, new List<SamplingPath> { own }, material.GetTexture("_MainTex"), true);
+                    if (own == null) return Unsupported(property + "Scroll moves sampling over time; original retained.");
+                    var paths = new List<SamplingPath> { own };
+                    if (property == "_MatcapNormal0" && VersionLabel() == "v1.35")
+                    {
+                        var second = OwnPath(material, "_MatcapNormal1", "_MatcapNormal1Scroll");
+                        if (second == null) return Unsupported("_MatcapNormal1Scroll moves sampling over time; original retained.");
+                        if (!second.Scale.Equals(own.Scale) || !second.Offset.Equals(own.Offset)) paths.Add(second);
+                    }
+                    return Result(property, paths, material.GetTexture("_MainTex"), true);
                 }
             }
             if (RawUv.Contains(property))

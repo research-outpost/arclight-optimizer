@@ -1,10 +1,15 @@
 using System;
+using System.Linq;
 using System.Text;
+using UnityEditor;
+using UnityEditor.Rendering;
+using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Reads the input signature (ISGN/ISG1 chunk) of a compiled Direct3D shader stage, to tell which semantics it
-    // declares, including system values such as SV_VertexID that Unity's attribute list leaves out.
+    // Input signature (ISGN/ISG1 chunk) of a compiled Direct3D stage, including system values such as SV_VertexID that Unity's attribute list leaves
+    // out.
     internal static class DxbcInputs
     {
         internal static bool Has(byte[] bytes, string semantic)
@@ -34,9 +39,40 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     }
                     return false;
                 }
-                return true; // No input signature found: assume it does.
+                return true; // No input signature: assume it does.
             }
             return true;
+        }
+    }
+
+    internal static class CompiledShader
+    {
+        // Whether any stage of an asked pass reads one of the inputs, or a pass is refused. Also true when a variant does not compile; clean is then
+        // false: maybe a one-off compiler failure, so don't keep the answer on disk.
+        internal static bool Reads(Material material, ShaderType[] stages, Func<ShaderData.Pass, bool> asked, Func<ShaderData.Pass, bool> refused, out bool clean, params string[] inputs)
+        {
+            clean = true;
+            var cleanShaders = VertexStreamStripper.WithoutError(material.shader);
+            try
+            {
+                var sub = ShaderUtil.GetShaderData(material.shader).ActiveSubshader;
+                // Every variant a world's or the lighting's global keywords can pick, not only the material's own.
+                var sets = VertexStreamStripper.VariantSets(material.shader, ref clean);
+                foreach (var pass in Enumerable.Range(0, sub.PassCount).Select(sub.GetPass).Where(asked))
+                {
+                    if (refused(pass)) return true;
+                    foreach (var stage in stages.Where(pass.HasShaderStage))
+                        foreach (var extra in sets)
+                        {
+                            var info = pass.CompileVariant(stage, material.shaderKeywords.Concat(extra).ToArray(), ShaderCompilerPlatform.D3D, BuildTarget.StandaloneWindows64);
+                            if (!info.Success) clean = false;
+                            if (!info.Success || inputs.Any(input => DxbcInputs.Has(info.ShaderData, input))) return true;
+                        }
+                }
+                return false;
+            }
+            catch (Exception) { clean = false; return true; }
+            finally { VertexStreamStripper.ClearErrors(cleanShaders); }
         }
     }
 }

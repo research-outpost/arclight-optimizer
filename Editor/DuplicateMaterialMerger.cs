@@ -8,15 +8,15 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Points every renderer slot (and every material-swap curve in a build-owned clip) at one material when two
-    // materials are identical in everything Unity serializes: shader, every property and texture reference,
-    // keywords, render queue, override tags, disabled passes and flags. Only the build avatar's renderers and
-    // build-owned clips are edited, never a material or any source asset. A material is left alone, as both
-    // keeper and duplicate, when any of these hold:
-    //  - a material.* curve animates a renderer that uses it (or a swap curve on that renderer lists it),
-    //  - the avatar has override controllers, a PlayableDirector or an unreadable material (animation or
-    //    serialization cannot be fully known).
-    // Anything left unrewritten keeps its own identical material, so skipping a reference never changes the look.
+    // Points renderer slots (and swap curves in build-owned clips) at one material when two are identical in everything Unity serializes: shader,
+    // properties, texture references, keywords, render queue, override tags, disabled passes, flags. Never edits a material or source asset. Left
+    // alone, as keeper and duplicate, when:
+    // - a material.* curve animates a renderer that uses it (or a swap curve on that renderer lists it),
+    // - a plain mesh draws it (or can be swapped to it) and its shader may read the object's own frame: Unity batches small plain meshes sharing a
+    //   material with vertices already in world space, losing that frame. Also keeps a pair apart that only one plain mesh draws; costs one small
+    //   material,
+    // - the avatar has override controllers or an unreadable material (animation or serialization not fully known).
+    // What is not rewritten keeps its identical material, so skipping a reference never changes the look.
     internal static class DuplicateMaterialMerger
     {
         private static readonly HashSet<string> Skipped = new HashSet<string>(StringComparer.Ordinal)
@@ -24,52 +24,48 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         private static readonly HashSet<string> SortedStrings = new HashSet<string>(StringComparer.Ordinal)
             { "m_ValidKeywords", "m_InvalidKeywords", "m_ShaderKeywords", "m_DisabledShaderPasses", "m_StringTagMap" };
 
-        // Returns the number of materials replaced by an identical one.
         internal static int Merge(GameObject root, IEnumerable<RuntimeAnimatorController> controllers,
             Func<Motion, bool> isSpecialMotion, Func<UnityEngine.Object, bool> isBuildOwned)
         {
             var list = controllers.Where(c => c).ToArray();
-            if (list.Any(c => !(c is AnimatorController)) ||
-                root.GetComponentsInChildren<UnityEngine.Playables.PlayableDirector>(true).Length > 0) return 0;
+            if (list.Any(c => !(c is AnimatorController))) return 0;
 
             var clips = list.Cast<AnimatorController>().SelectMany(AnimationClipDeduplicator.AllClips)
                 .Concat(root.GetComponentsInChildren<Animation>(true).SelectMany(a => AnimationUtility.GetAnimationClips(a.gameObject)))
                 .Where(clip => clip).Distinct().ToArray();
             var renderers = root.GetComponentsInChildren<Renderer>(true).Where(r => (r is MeshRenderer || r is SkinnedMeshRenderer) && !Exclusions.Excluded(r)).ToArray();
             var excluded = AnimatedMaterials(root, clips, renderers);
+            var plain = renderers.Where(r => r is MeshRenderer).ToArray();
+            bool ReadsObject(Material m) => m && !RigidAccessoryConverter.ObjectSpaceSafe(m) &&
+                !string.Equals(m.GetTag("DisableBatching", false, ""), "True", StringComparison.OrdinalIgnoreCase);
+            excluded.UnionWith(plain.SelectMany(r => r.sharedMaterials).Where(ReadsObject));
 
-            // Renderer-held materials first, so a keeper is one the avatar already uses.
+            // Materials that also sit where nothing below rewrites them (trail, particle system, excluded object, clip not the build's) ship anyway:
+            // they are the keepers; replacing one elsewhere saves nothing.
+            var held = new HashSet<Material>(root.GetComponentsInChildren<Renderer>(true).Except(renderers).SelectMany(r => r.sharedMaterials).Where(m => m));
             var candidates = new List<Material>();
             var seen = new HashSet<Material>();
             void Add(UnityEngine.Object value)
             {
                 if (value is Material m && m && !excluded.Contains(m) && seen.Add(m)) candidates.Add(m);
             }
-            foreach (var renderer in renderers) foreach (var material in renderer.sharedMaterials) Add(material);
             var ownedClips = clips.Where(clip => isBuildOwned(clip) && !isSpecialMotion(clip)).ToArray();
-            // Swaps onto an excluded renderer keep their materials (Arclight Exclude leaves its objects untouched):
-            // seed candidates with the same filter the rewrite below applies, so an excluded-only material is never
-            // counted as merged.
+            // Arclight Exclude leaves its objects untouched, so swaps onto them keep their materials.
             var protectedRenderers = root.GetComponentsInChildren<Renderer>(true).Where(Exclusions.Excluded).ToArray();
-            foreach (var clip in ownedClips)
-                foreach (var binding in SwapBindings(clip))
-                {
-                    if (protectedRenderers.Any(r => PathMatches(root, r, binding.path ?? ""))) continue;
-                    foreach (var key in AnimationUtility.GetObjectReferenceCurve(clip, binding)) Add(key.value);
-                }
-
-            var keepers = new Dictionary<string, List<(Material Material, byte[] Data)>>(StringComparer.Ordinal);
-            var replace = new Dictionary<Material, Material>();
-            foreach (var material in candidates)
+            bool Rewritten(AnimationClip clip, EditorCurveBinding binding) =>
+                ownedClips.Contains(clip) && !protectedRenderers.Any(r => PathMatches(root, r, binding.path ?? ""));
+            var swaps = clips.SelectMany(clip => SwapBindings(clip).Select(binding => (Clip: clip, Binding: binding,
+                Materials: AnimationUtility.GetObjectReferenceCurve(clip, binding).Select(key => key.value).OfType<Material>().Where(m => m).ToArray()))).ToArray();
+            foreach (var swap in swaps)
             {
-                byte[] data = Signature(material);
-                if (data == null) continue;
-                string hash = FingerprintService.Hash(data);
-                if (!keepers.TryGetValue(hash, out var bucket)) keepers.Add(hash, bucket = new List<(Material, byte[])>());
-                var keeper = bucket.FirstOrDefault(k => k.Data.SequenceEqual(data)).Material;
-                if (keeper == null) bucket.Add((material, data));
-                else replace.Add(material, keeper);
+                if (plain.Any(r => PathMatches(root, r, swap.Binding.path ?? ""))) excluded.UnionWith(swap.Materials.Where(ReadsObject));
+                if (!Rewritten(swap.Clip, swap.Binding)) held.UnionWith(swap.Materials);
             }
+            // Renderer-held first, so a keeper is one the avatar already uses.
+            foreach (var renderer in renderers) foreach (var material in renderer.sharedMaterials) Add(material);
+            foreach (var swap in swaps.Where(s => Rewritten(s.Clip, s.Binding))) foreach (var material in swap.Materials) Add(material);
+
+            var replace = Duplicates.Of(candidates.OrderByDescending(held.Contains), Signature);
             if (replace.Count == 0) return 0;
 
             foreach (var renderer in renderers)
@@ -84,29 +80,21 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 }
                 if (changed) renderer.sharedMaterials = materials;
             }
-            // Swaps onto an excluded renderer keep their materials (Arclight Exclude leaves its objects untouched).
-            foreach (var clip in ownedClips)
-                foreach (var binding in SwapBindings(clip))
-                {
-                    if (protectedRenderers.Any(r => PathMatches(root, r, binding.path ?? ""))) continue;
-                    var keys = AnimationUtility.GetObjectReferenceCurve(clip, binding);
-                    bool changed = false;
-                    for (int i = 0; i < keys.Length; i++)
-                    {
-                        if (!(keys[i].value is Material material) || !replace.TryGetValue(material, out var keeper)) continue;
-                        keys[i].value = keeper;
-                        changed = true;
-                    }
-                    if (changed) AnimationUtility.SetObjectReferenceCurve(clip, binding, keys);
-                }
-            return replace.Count;
+            foreach (var swap in swaps.Where(s => s.Materials.Any(replace.ContainsKey) && Rewritten(s.Clip, s.Binding)))
+            {
+                var keys = AnimationUtility.GetObjectReferenceCurve(swap.Clip, swap.Binding);
+                for (int i = 0; i < keys.Length; i++)
+                    if (keys[i].value is Material material && material && replace.TryGetValue(material, out var keeper)) keys[i].value = keeper;
+                AnimationUtility.SetObjectReferenceCurve(swap.Clip, swap.Binding, keys);
+            }
+            return replace.Keys.Count(m => !held.Contains(m));
         }
 
         private static IEnumerable<EditorCurveBinding> SwapBindings(AnimationClip clip) =>
             AnimationUtility.GetObjectReferenceCurveBindings(clip)
-                .Where(b => b.propertyName != null && b.propertyName.StartsWith("m_Materials.Array.data[", StringComparison.Ordinal));
+                .Where(b => SlotCurve.Is(b.propertyName));
 
-        // Materials on renderers that a material.* curve animates, plus the materials their swap curves list.
+        // On renderers a material.* curve animates, plus those their swap curves list.
         private static HashSet<Material> AnimatedMaterials(GameObject root, AnimationClip[] clips, Renderer[] renderers)
         {
             var animatedPaths = new HashSet<string>(StringComparer.Ordinal);
@@ -128,8 +116,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return excluded;
         }
 
-        // Curve paths are relative to the animator that plays them, which may sit below the avatar root, so any
-        // renderer whose path ends with the curve path counts. An empty path is the animator's own object.
+        // Curve paths are relative to the playing animator, which may sit below the avatar root, so any renderer whose path ends with the curve path
+        // counts. Empty: the animator's own object.
         private static bool PathMatches(GameObject root, Renderer renderer, string curvePath)
         {
             if (curvePath.Length == 0)
@@ -165,7 +153,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             catch (NotSupportedException) { return null; }
         }
 
-        // Entries are keyed by property name and written in name order, so serialization order cannot differ.
+        // Keyed and sorted by property name, so serialization order cannot differ.
         private static void WriteSavedProperties(BinaryWriter writer, SerializedProperty saved)
         {
             foreach (string kind in new[] { "m_TexEnvs", "m_Ints", "m_Floats", "m_Colors" })
@@ -225,7 +213,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
 
-        // Full precision for every numeric type; an unknown type makes the whole material ineligible.
+        // Full precision; an unknown type makes the whole material ineligible.
         private static void WriteLeaf(BinaryWriter writer, SerializedProperty p)
         {
             switch (p.propertyType)

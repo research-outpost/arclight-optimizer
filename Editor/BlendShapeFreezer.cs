@@ -7,24 +7,21 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Bakes blend shapes that nothing can change into the mesh, and drops shapes that move nothing.
-    //  - Frozen: a shape no clip animates (or every clip only animates to the weight it already has) and VRChat does
-    //    not drive (visemes, eyelids), at the same weight on every
-    //    renderer using the mesh. Its delta at that weight is added to positions, normals and tangents, as Unity's
-    //    skinning adds it each frame, and the shape is removed (weight 0: removed with nothing to add). Multi-frame
-    //    shapes follow Unity's piecewise interpolation; a weight outside the frame range keeps the shape.
-    //  - Removed: a shape whose every frame is zero, unless VRChat drives it (a clip animating it then animates
-    //    nothing, as before).
-    //  - Kept: shapes MMD worlds animate by name on the root "Body" mesh, everything on meshes with Cloth, meshes an
-    //    animation swaps in or another component uses, and renderers that a component other than the avatar
-    //    descriptor references. The descriptor's eyelid indices are renumbered to the new shape order.
-    // Nothing changes when the avatar's animation cannot be read.
-    internal static class BlendShapeFreezer
+    // Bakes shapes nothing can change into the mesh, and drops shapes that move nothing.
+    // - Frozen: no clip animates it (or only to the weight it has), VRChat does not drive it (visemes, eyelids), and all renderers of the mesh have
+    //   it at one weight. Its delta is added to positions, normals and tangents, as Unity's skinning does. Multi-frame shapes follow Unity's
+    //   piecewise interpolation; a weight outside the frame range keeps the shape.
+    // - Removed: every frame is zero, unless VRChat drives it (a clip animating it then animates nothing, as before).
+    // - Kept: shapes MMD worlds animate by name on the root "Body" mesh; everything on meshes with Cloth, meshes an animation swaps in or another
+    //   component uses, and renderers referenced by a component other than the avatar descriptor or a particle system.
+    // The descriptor's eyelid indices are renumbered. Nothing changes when the avatar's animation cannot be read.
+    internal sealed class BlendShapeFreezer : Pass
     {
-        internal sealed class Result { public int Meshes, Frozen, Removed; public long Bytes; }
+        internal sealed class Result { public int Frozen, Removed; public long Bytes; }
 
-        // Shape names MMD dance worlds animate on a mesh named "Body" at the avatar root (from Avatar Optimizer's list
-        // of the Yi MMD World and Xoriu sheets).
+        internal Action<Edit, Result> Tell = (edit, done) => { };
+
+        // MMD dance worlds animate these on a mesh named "Body" at the avatar root (Avatar Optimizer's list of the Yi MMD World and Xoriu sheets).
         internal static readonly HashSet<string> MmdShapes = new HashSet<string>(StringComparer.Ordinal)
         {
             "a", "Ah", "あ", "i", "Ch", "い", "u", "U", "う", "e", "E", "え", "o", "Oh", "お", "Niyari", "Grin", "にやり",
@@ -45,41 +42,26 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         {
             if (analysis.BlendShapeDrivenByPlatform(renderer, shape)) return false;
             var bindings = analysis.BindingsOn(renderer, p => p == "blendShape." + shape).ToList();
-            // A summed curve (additive, or a non-normalized Direct tree) adds its value, so only 0 leaves the weight unchanged.
-            return bindings.Count > 0 && bindings.All(b => b.FloatCurve != null && b.FloatCurve.keys.Length > 0 && (!b.Summed || weight == 0) &&
+            // Summed curves (additive, or a non-normalized Direct tree) add their value: only 0 leaves the weight unchanged.
+            return bindings.Count > 0 && bindings.All(b => b.FloatCurve != null && b.FloatCurve.keys.Length > 0 && (!b.Summed || weight == 0) && !analysis.Doubles(b, renderer) &&
                 b.FloatCurve.keys.All(k => k.value == weight && CurveFacts.Flat(k.inTangent) && CurveFacts.Flat(k.outTangent)));
         }
 
-        // keepMmdShapes: keep the MMD world shape names on the root "Body" mesh (the component's MMD Support setting).
-        internal static Result Run(AvatarAnalysis analysis, Action<Object, Object> register, bool keepMmdShapes = true)
+        // keepMmdShapes: the component's MMD Support setting.
+        internal override void Run(Edit edit)
         {
             var result = new Result();
-            if (!analysis.Complete) return result;
+            var analysis = edit.Avatar;
             var root = analysis.Root;
-            var users = new Dictionary<Mesh, List<SkinnedMeshRenderer>>();
-            var blocked = new HashSet<Mesh>(analysis.AnimatedObjectValues.OfType<Mesh>());
-            foreach (var component in root.GetComponentsInChildren<Component>(true))
+            var plans = new Dictionary<Mesh, (List<SkinnedMeshRenderer> Renderers, Dictionary<int, float> Freeze, HashSet<int> Remove)>();
+            foreach (var users in edit.Meshes(Tie.Particles | Tie.PropertyBlock))
             {
-                if (component is SkinnedMeshRenderer skinned && skinned.sharedMesh)
-                {
-                    if (Exclusions.Excluded(skinned)) blocked.Add(skinned.sharedMesh);
-                    if (!users.TryGetValue(skinned.sharedMesh, out var list)) users.Add(skinned.sharedMesh, list = new List<SkinnedMeshRenderer>());
-                    list.Add(skinned);
-                }
-                else if (component is MeshFilter filter && filter.sharedMesh) blocked.Add(filter.sharedMesh);
-            }
-
-            foreach (var pair in users)
-            {
-                var mesh = pair.Key;
-                var renderers = pair.Value;
-                if (mesh.blendShapeCount == 0 || !mesh.isReadable || blocked.Contains(mesh)) continue;
-                if (analysis.ReferencesTo(mesh).Any(c => !(c is SkinnedMeshRenderer))) continue;
-                if (renderers.Any(r => r.GetComponent<Cloth>() || analysis.IsAnimated(r, p => p == "m_Mesh") ||
-                    analysis.ReferencesTo(r).Any(c => c.GetType().Name != "VRCAvatarDescriptor"))) continue;
-
-                bool mmdBody = keepMmdShapes && renderers.Any(r => r.name == "Body" && r.transform.parent == root.transform);
+                var mesh = users.Key;
+                if (mesh.blendShapeCount == 0 || !users.All(r => r is SkinnedMeshRenderer && analysis.ReferencesTo(r).All(c => Descriptor.Is(c) || c is ParticleSystem))) continue;
+                var renderers = users.Cast<SkinnedMeshRenderer>().ToList();
+                bool mmdBody = edit.Settings.KeepMmdShapes && renderers.Any(r => r.name == "Body" && r.transform.parent == root.transform);
                 bool faceTracking = renderers.Any(analysis.IsNativeFaceTrackingMesh);
+                bool emits = renderers.Any(r => analysis.ReferencesTo(r).Any(c => c is ParticleSystem));
                 var freeze = new Dictionary<int, float>();
                 var remove = new HashSet<int>();
                 for (int shape = 0; shape < mesh.blendShapeCount; shape++)
@@ -87,59 +69,91 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     string name = mesh.GetBlendShapeName(shape);
                     bool driven = renderers.Any(r => analysis.BlendShapeDrivenByPlatform(r, name)) || mmdBody && MmdShapes.Contains(name);
                     if (driven) continue;
-                    // Native face tracking writes these shapes itself: a stack like FermataFT fails the build when any
-                    // shape its outputs bind no longer exists, whether or not an animator curve ever touches it (the
-                    // shapes are written by the SDK at runtime, not by curves). Leave every shape on such a mesh alone.
-                    if (faceTracking) continue;
+                    // On a native face tracking mesh a stack like FermataFT fails the build when a shape a clip names is gone, even one that moves
+                    // nothing. Shapes that clips only hold in place go together with their curves. Shapes VRChat writes itself were kept above.
+                    if (faceTracking && renderers.Any(r => analysis.BlendShapeAnimated(r, name) && !(AnimatedOnlyTo(analysis, r, name, r.GetBlendShapeWeight(shape)) &&
+                        analysis.BindingsOn(r, p => p == "blendShape." + name).All(b => !b.Fixed && AvatarAnalysis.ResolveSingle(b.Owner, b.Curve.path) != null)))) continue;
                     if (IsZero(mesh, shape)) { remove.Add(shape); continue; }
                     float weight = renderers[0].GetBlendShapeWeight(shape);
                     if (renderers.Any(r => r.GetBlendShapeWeight(shape) != weight)) continue;
-                    // Animated only to the weight it already has: every value the animator can write is that weight (an
-                    // interpolation of equal values, or the Write Defaults value; curves that add to others must be 0). Its curves animate
-                    // a shape that no longer exists, which changes nothing.
+                    if (emits && weight != 0) continue; // Baking a shape at 0 moves no point a particle can start from.
+                    if (weight != 0 && MeshCopy.Compressed(mesh)) continue; // Rounds vertices, but not what a shape adds to them.
+                    // Animated only to its own weight: the animator can write nothing else (interpolation of equal values, or the Write Defaults
+                    // value; curves that add must be 0). Its curves then animate a missing shape, which changes nothing.
                     if (renderers.Any(r => analysis.BlendShapeAnimated(r, name) && !AnimatedOnlyTo(analysis, r, name, weight))) continue;
                     if (Frames(mesh, shape, weight) == null) continue;
                     freeze[shape] = weight;
                 }
+                if (freeze.Count + remove.Count > 0) plans.Add(mesh, (renderers, freeze, remove));
+            }
+
+            // An optimizer that joins meshes later renames shapes of one name, but only those it still finds. A curve whose shape is gone would then
+            // drive another mesh's shape of that name, so such a shape stays.
+            if (!edit.MeshesFinal)
+            {
+                bool Goes(Mesh mesh, int shape) => plans.TryGetValue(mesh, out var plan) && (plan.Freeze.ContainsKey(shape) || plan.Remove.Contains(shape));
+                var staying = new HashSet<string>(MeshUsers.All(root).Where(u => u.Any(r => r is SkinnedMeshRenderer)).Select(u => u.Key).SelectMany(m => Enumerable.Range(0, m.blendShapeCount).Where(s => !Goes(m, s)).Select(m.GetBlendShapeName)), StringComparer.Ordinal);
+                foreach (var pair in plans)
+                    foreach (int shape in pair.Value.Freeze.Keys.Concat(pair.Value.Remove).ToList())
+                    {
+                        string name = pair.Key.GetBlendShapeName(shape);
+                        if (!staying.Contains(name) || !pair.Value.Renderers.Any(r => analysis.BindingsOn(r, p => p == "blendShape." + name)
+                            .Any(b => b.FloatCurve == null || b.FloatCurve.keys.Any(k => k.value != 0)))) continue;
+                        pair.Value.Freeze.Remove(shape);
+                        pair.Value.Remove.Remove(shape);
+                    }
+            }
+
+            // Where curves go too, a clip must keep its length: the shape whose curve ends last stays unless something else ends as late.
+            float End(AvatarAnalysis.Binding b) => b.FloatCurve != null && b.FloatCurve.length > 0 ? b.FloatCurve[b.FloatCurve.length - 1].time : 0;
+            var dropped = new Dictionary<AvatarAnalysis.Binding, (Mesh Mesh, int Shape)>();
+            foreach (var pair in plans.Where(p => p.Value.Renderers.Any(analysis.IsNativeFaceTrackingMesh)))
+                foreach (int shape in pair.Value.Freeze.Keys.Concat(pair.Value.Remove))
+                    foreach (var curve in pair.Value.Renderers.SelectMany(r => analysis.BindingsOn(r, p => p == "blendShape." + pair.Key.GetBlendShapeName(shape))))
+                        dropped[curve] = (pair.Key, shape);
+            foreach (var clip in analysis.Bindings.GroupBy(b => b.ClipKey))
+            {
+                var last = clip.Where(dropped.ContainsKey).OrderByDescending(End).FirstOrDefault();
+                if (last == null || clip.Any(b => !dropped.ContainsKey(b) && End(b) >= End(last))) continue;
+                var (mesh, shape) = dropped[last];
+                plans[mesh].Freeze.Remove(shape);
+                plans[mesh].Remove.Remove(shape);
+                foreach (var stays in dropped.Where(d => d.Value == (mesh, shape)).Select(d => d.Key).ToList()) dropped.Remove(stays);
+            }
+
+            foreach (var pair in plans)
+            {
+                var mesh = pair.Key;
+                var (renderers, freeze, remove) = pair.Value;
+                // Unity may not draw a skinned mesh with neither bones nor blend shapes in the player.
+                if (freeze.Count + remove.Count == mesh.blendShapeCount && (mesh.bindposes.Length == 0 || mesh.GetBonesPerVertex().Length == 0))
+                {
+                    if (remove.Count > 0) remove.Remove(remove.First()); else freeze.Remove(freeze.Keys.First());
+                }
                 if (freeze.Count + remove.Count == 0) continue;
 
                 var copy = Build(mesh, freeze, remove);
-                if (!copy) continue;
-                long before = Size(mesh), after = Size(copy);
-                register(mesh, copy);
                 var kept = Enumerable.Range(0, mesh.blendShapeCount).Where(s => !freeze.ContainsKey(s) && !remove.Contains(s)).ToArray();
                 foreach (var renderer in renderers)
                 {
-                    var weights = kept.Select(s => renderer.GetBlendShapeWeight(s)).ToArray();
-                    // Rebind, so the re-indexed weights are what a later controller commit captures (a bound Animator
-                    // would otherwise write back the weights it captured before the mesh was rebuilt).
-                    SkinnedMeshMerger.Rebind(renderer, () =>
-                    {
-                        renderer.sharedMesh = copy;
-                        for (int i = 0; i < kept.Length; i++) renderer.SetBlendShapeWeight(i, weights[i]);
-                    });
-                    RenumberEyelids(root, renderer, kept);
+                    edit.Draw(renderer, copy, weights: kept.Select(renderer.GetBlendShapeWeight).ToArray());
+                    Descriptor.MoveEyelids(edit, renderer, n => Array.IndexOf(kept, n));
                 }
-                result.Meshes++;
                 result.Frozen += freeze.Count;
                 result.Removed += remove.Count;
-                result.Bytes += before - after;
+                result.Bytes += Size(mesh) - Size(copy);
+                foreach (var curve in dropped.Where(d => d.Value.Mesh == mesh && !kept.Contains(d.Value.Shape))) edit.DropCurve(curve.Key);
             }
-            return result;
+            if (result.Frozen + result.Removed > 0) Tell(edit, result);
         }
 
         private static bool IsZero(Mesh mesh, int shape)
         {
-            var v = new Vector3[mesh.vertexCount]; var n = new Vector3[mesh.vertexCount]; var t = new Vector3[mesh.vertexCount];
-            for (int f = 0; f < mesh.GetBlendShapeFrameCount(shape); f++)
-            {
-                mesh.GetBlendShapeFrameVertices(shape, f, v, n, t);
-                if (v.Any(x => !x.Equals(Vector3.zero)) || n.Any(x => !x.Equals(Vector3.zero)) || t.Any(x => !x.Equals(Vector3.zero))) return false;
-            }
-            return true;
+            bool Zero(Vector3[] deltas) => deltas.All(d => d.Equals(Vector3.zero));
+            return MeshCopy.Frames(mesh, s => s == shape).All(f => Zero(f.Positions) && Zero(f.Normals) && Zero(f.Tangents));
         }
 
-        // The frames and factors Unity applies at this weight, or null when the weight is outside what can be reproduced.
+        // Null: the weight is outside what can be reproduced.
         internal static (int Frame, float Factor)[] Frames(Mesh mesh, int shape, float weight)
         {
             var frameWeights = new float[mesh.GetBlendShapeFrameCount(shape)];
@@ -147,8 +161,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return Frames(frameWeights, weight);
         }
 
-        // The same decision on the frame weights alone, so malformed weights can be tested without a mesh that holds
-        // them (Mesh.AddBlendShapeFrame refuses a frame weight that does not exceed the one before it).
+        // On weights alone, to test malformed ones: Mesh.AddBlendShapeFrame refuses a weight that does not exceed the one before it.
         internal static (int Frame, float Factor)[] Frames(float[] frameWeights, float weight)
         {
             int count = frameWeights.Length;
@@ -157,11 +170,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (count == 1)
             {
                 float only = frameWeights[0];
-                if (only <= 0) return null; // Unity assumes 100 for a lone frame; zero is malformed input, not reproducible.
+                if (only <= 0) return null; // Unity assumes 100 for a lone frame; zero is malformed, not reproducible.
+                if (weight < 0 || weight > only) return null; // VRChat clamps the weight there, this would not.
                 return new[] { (0, weight / only) };
             }
-            // Unity requires increasing frame weights; equal or decreasing ones cannot be interpolated, whichever
-            // segment the weight falls in, so the whole shape is not reproduced.
+            // Unity requires increasing frame weights; equal or decreasing ones cannot be interpolated, so the whole shape is refused, whichever
+            // segment the weight falls in.
             for (int i = 1; i < count; i++)
                 if (frameWeights[i] <= frameWeights[i - 1]) return null;
             float first = frameWeights[0], last = frameWeights[count - 1];
@@ -179,10 +193,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return null;
         }
 
-        private static Mesh Build(Mesh mesh, Dictionary<int, float> freeze, HashSet<int> remove)
+        private static Mesh Build(Mesh mesh, Dictionary<int, float> freeze, HashSet<int> remove) => MeshCopy.Edited(mesh, copy =>
         {
-            var copy = Object.Instantiate(mesh);
-            copy.name = mesh.name;
             var vertices = mesh.vertices; var normals = mesh.normals; var tangents = mesh.tangents;
             bool hasNormals = normals.Length == vertices.Length, hasTangents = tangents.Length == vertices.Length;
             var dv = new Vector3[vertices.Length]; var dn = new Vector3[vertices.Length]; var dt = new Vector3[vertices.Length];
@@ -201,53 +213,18 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             copy.vertices = vertices;
             if (hasNormals) copy.normals = normals;
             if (hasTangents) copy.tangents = tangents;
-            for (int shape = 0; shape < mesh.blendShapeCount; shape++)
-            {
-                if (freeze.ContainsKey(shape) || remove.Contains(shape)) continue;
-                for (int f = 0; f < mesh.GetBlendShapeFrameCount(shape); f++)
-                {
-                    mesh.GetBlendShapeFrameVertices(shape, f, dv, dn, dt);
-                    copy.AddBlendShapeFrame(mesh.GetBlendShapeName(shape), mesh.GetBlendShapeFrameWeight(shape, f), dv, dn, dt);
-                }
-            }
-            copy.bounds = mesh.bounds;
-            return copy;
-        }
+            foreach (var (shape, frame, positions, normalDeltas, tangentDeltas) in MeshCopy.Frames(mesh, s => !freeze.ContainsKey(s) && !remove.Contains(s)))
+                MeshCopy.AddFrame(copy, mesh, shape, frame, positions, normalDeltas, tangentDeltas);
+        });
 
-        // Approximate stored size: base vertex data plus, per frame, an index and three deltas for each vertex it moves
-        // (Unity stores blend shapes sparsely).
+        // Approximate stored size: base vertex data plus, per frame, an index and three deltas per moved vertex (Unity stores shapes sparsely).
         private static long Size(Mesh mesh)
         {
             long entries = 0;
-            int n = mesh.vertexCount;
-            Vector3[] v = new Vector3[n], nr = new Vector3[n], t = new Vector3[n];
-            for (int s = 0; s < mesh.blendShapeCount; s++)
-                for (int f = 0; f < mesh.GetBlendShapeFrameCount(s); f++)
-                {
-                    mesh.GetBlendShapeFrameVertices(s, f, v, nr, t);
-                    for (int i = 0; i < n; i++)
-                        if (v[i].x != 0 || v[i].y != 0 || v[i].z != 0 || nr[i].x != 0 || nr[i].y != 0 || nr[i].z != 0 || t[i].x != 0 || t[i].y != 0 || t[i].z != 0) entries++;
-                }
-            return MeshAndAudioOptimizer.MeshBytes(mesh) + entries * 40;
-        }
-
-        // The descriptor stores eyelid shapes by index; point them at the same shapes in the new order.
-        internal static void RenumberEyelids(GameObject root, SkinnedMeshRenderer renderer, int[] kept)
-        {
-            foreach (var descriptor in root.GetComponents<Component>().Where(c => c && c.GetType().Name == "VRCAvatarDescriptor"))
-                using (var serialized = new SerializedObject(descriptor))
-                {
-                    if (serialized.FindProperty("customEyeLookSettings.eyelidsSkinnedMesh")?.objectReferenceValue != renderer) continue;
-                    var indices = serialized.FindProperty("customEyeLookSettings.eyelidsBlendshapes");
-                    if (indices == null) continue;
-                    for (int i = 0; i < indices.arraySize; i++)
-                    {
-                        var element = indices.GetArrayElementAtIndex(i);
-                        int next = Array.IndexOf(kept, element.intValue);
-                        element.intValue = next >= 0 ? next : -1;
-                    }
-                    serialized.ApplyModifiedPropertiesWithoutUndo();
-                }
+            foreach (var (_, _, v, n, t) in MeshCopy.Frames(mesh))
+                for (int i = 0; i < v.Length; i++)
+                    if (!v[i].Equals(Vector3.zero) || !n[i].Equals(Vector3.zero) || !t[i].Equals(Vector3.zero)) entries++;
+            return MeshCopy.Bytes(mesh) + entries * 40;
         }
     }
 }

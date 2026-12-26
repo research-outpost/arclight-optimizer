@@ -7,18 +7,16 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
 {
-    // A texture big enough to matter whose texels are almost all fully transparent. A decal or cutout like that draws
-    // next to nothing wherever the shader uses its alpha, and still costs its full size in texture memory. No build pass
-    // can shrink one — a decal maps its whole texture inside the region its placement covers, so cropping has no unused
-    // texel to take — so the honest output is a card that says what it costs and what to do by hand.
-    // Read from the decoded PNG rather than the imported texture: the import may be compressed already, and a palette
-    // image's alpha only shows once decoded.
+    // Large texture whose texels are almost all fully transparent (decal, cutout): draws next to nothing wherever the shader uses its alpha, still
+    // costs full texture memory. No build pass can shrink one (a decal maps its whole texture inside its placement, so no unused texel to crop), so a
+    // card states the cost and the manual fix.
+    // Read from the decoded PNG, not the import: that may be compressed already, and a palette image's alpha only shows once decoded.
     internal static partial class AvatarAnalyzer
     {
         private const int EmptySizeCandidate = 1024;
         private const double EmptyTransparentShare = 0.999;
-        // Below this the texels are not worth a card even when the image is empty (a 2048 px title card holding 98 KiB of
-        // mostly-transparent text next to a 5.3 MiB decal only dilutes it): the card is about memory somebody would miss.
+        // Below this no card even for an empty image: the card is about memory somebody would miss (98 KiB of mostly transparent 2048 px title card
+        // next to a 5.3 MiB decal only dilutes it).
         private const long EmptyMemoryFloor = 512 * 1024;
 
         private static void EmptyTextureChecks(Avatar avatar, List<Finding> findings)
@@ -54,38 +52,48 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     Bullets(empty.Select(entry => entry.Texture.name + " (" + entry.Size + " px, " + Percent(entry.Share) +
                         " transparent, " + Bytes(CostHints.Bytes(entry.Texture)) + ")" +
                         (string.IsNullOrEmpty(entry.Content) ? "" : "; " + entry.Content))),
-                Fix = "If the decal or mask is not needed, clear its texture slot. If it is, a texture whose whole content is the " +
-                    "square named above can be replaced by a copy of exactly that square, with the decal position set to the place " +
-                    "and its scale to the size the line gives: it draws the same for a fraction of the memory. Otherwise lower that " +
+                Fix = "If the decal or mask is not needed, clear its texture slot. If it is, a decal whose whole content is the " +
+                    "rectangle named above can use a copy of exactly that rectangle for a fraction of the memory: multiply its X and Y scale " +
+                    "by the scale the line gives, and add (place - 0.5) x its old scale to its position. Otherwise lower that " +
                     "texture's Max Size in its import settings, and Texture Size Cap does the same for every texture on the avatar.",
                 Identity = string.Join("\n", empty.Select(entry => entry.Texture.name + "|" + entry.Size + "|" + Percent(entry.Share)))
             });
         }
 
-        // Percentage of texels whose alpha is exactly zero, or -1 when the file cannot be read as a PNG here (not an
-        // asset, no alpha channel, a header this reader does not handle). A source with no alpha is opaque by definition.
+        // Share of texels with alpha exactly 0. -1 when that says nothing: not readable as PNG here (not an asset, no alpha channel, unhandled
+        // header), import takes alpha from elsewhere or drops it, or clear texels hold more than one colour (packed mask, whose data alpha does not
+        // hide).
         private static double TransparentShare(Texture2D texture, out string content)
         {
             content = null;
             string path = AssetDatabase.GetAssetPath(texture);
             if (string.IsNullOrEmpty(path) || !path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
-                !File.Exists(LongPath.For(path))) return -1;
+                !File.Exists(LongPath.For(path)) || !(AssetImporter.GetAtPath(path) is TextureImporter importer) ||
+                importer.alphaSource != TextureImporterAlphaSource.FromInput || importer.swizzleA != TextureImporterSwizzle.A) return -1;
             try
             {
-                // Decoded rather than gated on the header's alpha flag: a palette PNG carries its transparency in a tRNS
-                // chunk, so the header says "no alpha" for a decal that is almost entirely see-through (LowPoly's error.png).
-                var pixels = PngPixels.Decode(File.ReadAllBytes(LongPath.For(path)), out var info);
+                // Decode only files with alpha: a 4096 px one takes 64 MB. Inspect counts a palette's transparency.
+                var bytes = File.ReadAllBytes(LongPath.For(path));
+                if (!PngPixels.Inspect(bytes).Alpha) return -1;
+                var pixels = PngPixels.Decode(bytes, out var info);
                 if (pixels == null || pixels.Length == 0) return -1;
-                long transparent = pixels.LongCount(pixel => pixel.a == 0);
-                content = Content(pixels, info.Width, info.Height);
-                return (double)transparent / pixels.Length;
+                long transparent = 0;
+                var clear = new Color32();
+                foreach (var pixel in pixels)
+                {
+                    if (pixel.a != 0) continue;
+                    if (transparent++ == 0) clear = pixel;
+                    else if (pixel.r != clear.r || pixel.g != clear.g || pixel.b != clear.b) return -1;
+                }
+                double share = (double)transparent / pixels.Length;
+                if (share >= EmptyTransparentShare) content = Content(pixels, info.Width, info.Height);
+                return share;
             }
             catch (Exception) { return -1; }
         }
 
-        // What the visible texels are, when they are one colour: the square to use instead of the sheet, its colour, the
-        // decal position that places it (the square's centre) and the scale that sizes it (its share of the sheet). Empty
-        // when there is nothing visible or the content is more than one colour, where no such copy exists.
+        // For visible texels of one colour: the rectangle to use instead of the sheet, its colour, centre in the sheet and share of the sheet's width
+        // and height. Empty when nothing is visible or there is more than one colour (no such copy exists).
         private static string Content(Color32[] pixels, int width, int height)
         {
             int minX = int.MaxValue, minY = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue;
@@ -105,7 +113,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             var colour = colours.First();
             string where = "at (" + minX + "," + minY + "), " + "place " +
                 Number((minX + squareWidth / 2f) / width, 4) + ", " + Number((minY + squareHeight / 2f) / height, 4) +
-                ", scale " + Number((float)squareWidth / width, 4);
+                ", scale " + Number((float)squareWidth / width, 4) + ", " + Number((float)squareHeight / height, 4);
             return "content " + squareWidth + "x" + squareHeight + " of RGBA(" + colour.r + "," + colour.g + "," + colour.b + "," + colour.a +
                 ") " + where;
         }

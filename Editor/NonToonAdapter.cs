@@ -7,17 +7,15 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // lilxyzw NonToon 0.1.3 on Shader Core 0.1.12 and NonToon 0.3.0 on Shader Core 0.3.0, built-in pipeline passes. Shader Core generates the
-    // shader at import from the .scshader, its shader library and the modules enabled for it in
-    // ProjectSettings/jp.lilxyzw.shadercore.asset, so support is pinned to the audited generated source.
-    // Forward, add, outline, shadow-caster and meta passes all read textures at interpolated mesh UVs
-    // (outlines only move vertices; NonToonFur shells interpolate UVs inside each triangle):
-    //  - _BaseTexture, _SharedMask, _NormalMap, Details _DetailMask and Shade _SDFMap: raw UV0 through
-    //    _BaseTexture's sampler (these properties have no scale/offset).
-    //  - Details Detail0-3 texture and normal map: the UV0-UV3 channel picked by DetailNUV, scaled by the
-    //    detail texture's _ST (the normal map shares it), fixed Repeat sampler.
-    //  - NonToonFur _FurNoiseMask: raw UV0 times _FurNoiseTiling, fixed Repeat sampler.
-    // With _NormalMapWithRoughness the normal maps pack roughness into x/z, so they are data, not normals.
+    // lilxyzw NonToon 0.1.3 on Shader Core 0.1.12 and NonToon 0.3.0 on Shader Core 0.3.0, built-in pipeline passes. Shader Core generates the shader
+    // at import from the .scshader, its library and the modules enabled in ProjectSettings/jp.lilxyzw.shadercore.asset, so support is pinned to the
+    // audited generated source. Forward, add, outline, shadow-caster and meta passes all read textures at interpolated mesh UVs (outlines only move
+    // vertices; NonToonFur shells interpolate UVs inside each triangle):
+    // - _BaseTexture, _SharedMask, _NormalMap, Details _DetailMask and Shade _SDFMap: raw UV0 (no scale/offset) through _BaseTexture's sampler.
+    // - Details Detail0-3 texture and normal map: UV0-UV3 by DetailNUV, scaled by the detail texture's _ST (shared by the normal map), fixed Repeat
+    //   sampler.
+    // - NonToonFur _FurNoiseMask: raw UV0 times _FurNoiseTiling, fixed Repeat sampler.
+    // With _NormalMapWithRoughness the normal maps pack roughness into x/z: data, not normals.
     internal sealed class NonToonAdapter : ITextureSamplingAdapter
     {
         private const string Id = "nontoon-0.1.3-static-v1";
@@ -26,10 +24,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         internal const string FurShaderPath = Folder + "NonToonFur.scshader";
         internal const string Details = "_jp_lilxyzw_nontoon_details_";
         private const string SdfMap = "_jp_lilxyzw_nontoon_shade_SDFMap";
-        // SHA-256 of each generated "Shader Source" sub-asset (line endings normalized) with all ten
-        // NonToon modules enabled, the package default. 0.3.0 changes no texture lookup: its masks still read
-        // sd.mask[<...MaskChannel>] (now through SCRemap, a saturate of a * x + y), and fog, lighting and fur shell
-        // placement changes move no UV (fur shells still interpolate inside each triangle).
+        // SHA-256 of each generated "Shader Source" sub-asset (line endings normalized) with all ten NonToon modules enabled, the package default.
+        // 0.3.0 changes no texture lookup: masks still read sd.mask[<...MaskChannel>] (through SCRemap, a saturate of a * x + y), and its fog,
+        // lighting and fur shell placement changes move no UV.
         // ponytail: exact source pin; other module selections or releases are retained until audited.
         private static readonly Dictionary<string, string[]> AuditedSources = new Dictionary<string, string[]>(StringComparer.Ordinal)
         {
@@ -48,18 +45,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         }
 
         // Channel reads in the audited source (NonToon modules plus Shader Core 0.1.12):
-        //  - Shade SDF map: .r/.g/.b. Fur noise mask: .r.
-        //  - _BaseTexture: albedo alpha only feeds sd.col.a, which NonToonFur replaces with fur noise and which
-        //    rendering mode 0 (Opaque) resets to 1 before any use; modules read albedoAlpha.rgb only.
-        //  - _SharedMask: every read is sd.mask[<...MaskChannel>] (sd.maskTexture is assigned but never read),
-        //    so it reads the union of the channels the material's mask-channel selectors pick.
-        // Detail masks read all four channels.
+        // - Shade SDF map: .r/.g/.b. Fur noise mask: .r.
+        // - _BaseTexture: modules read albedoAlpha.rgb only; alpha only feeds sd.col.a, which NonToonFur replaces with fur noise and rendering mode 0
+        //   (Opaque) resets to 1 before any use.
+        // - _SharedMask: only sd.mask[<...MaskChannel>] (sd.maskTexture is never read): the union of the channels the material's selectors pick.
+        // - Detail masks: all four.
         private static TextureChannels Channels(Material material, string property)
         {
             if (property == SdfMap) return TextureChannels.RGB;
             if (property == "_FurNoiseMask") return TextureChannels.R;
-            // Details phase_base.hlsl 5-20: each detail texture multiplies into sd.albedoAlpha (alpha times 1), so its alpha reaches
-            // only the same sd.col.a as the base texture's.
+            // Details phase_base.hlsl 5-20: detail textures multiply into sd.albedoAlpha (alpha times 1), so their alpha reaches only the same
+            // sd.col.a as the base texture's.
             if (property == "_BaseTexture" || property.StartsWith(Details + "Detail", StringComparison.Ordinal) && property.EndsWith("Texture", StringComparison.Ordinal))
                 return !ShaderAdapterRegistry.FallbackReadsAlpha(material) &&
                     (AssetDatabase.GetAssetPath(material.shader) == FurShaderPath || (material.HasProperty("_RenderingMode") && Value(material, "_RenderingMode") == 0))
@@ -110,7 +106,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             {
                 string texture = Details + "Detail" + i + "Texture";
                 if (property != texture && property != Details + "Detail" + i + "NormalMap") continue;
-                // Read through Value(): these selectors may be float-stored Ints, exactly as the helper documents.
+                // Through Value(): these selectors may be float-stored Ints.
                 int uv = (int)Value(material, Details + "Detail" + i + "UV");
                 if (uv < 0 || uv > 3) return Unsupported("NonToon detail UV selector is outside UV0-UV3; original retained.");
                 return Supported(property == texture ? TextureSemantics.Color : NormalSemantics(material), new SamplingPath { UvChannel = uv,
@@ -124,8 +120,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         private static string SourceFailure(string path) => ShaderAdapterRegistry.PinnedSourceFailure(path, AuditedSources[path], () =>
             {
-                // The generated source is the TextAsset named "Shader Source" (mirrors ShaderFacts.ContainerSource);
-                // hashing any other sub-asset would false-fail the pin when the container grows one.
+                // The TextAsset named "Shader Source" (mirrors ShaderFacts.ContainerSource); hashing another sub-asset would false-fail the pin when
+                // the container grows one.
                 var source = AssetDatabase.LoadAllAssetsAtPath(path).OfType<TextAsset>().FirstOrDefault(t => t.name == "Shader Source");
                 return source ? FingerprintService.Hash(Encoding.UTF8.GetBytes(source.text.Replace("\r\n", "\n"))) : null;
             },

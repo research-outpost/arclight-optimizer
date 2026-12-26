@@ -9,6 +9,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
     internal static class TextureSafety
     {
+        // Only stands in the way of making the texture again: editing its finished data keeps its transparency.
+        internal const string PreservesCoverage = "Preserve Coverage is on in its import settings, so clearing unused areas would change its transparency at a distance.";
+
         public static TextureImporter Validate(Texture2D source)
         {
             if (!source) throw new InvalidOperationException("Only persistent Texture2D assets are supported.");
@@ -43,8 +46,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 (header.BitDepth != 8 && header.BitDepth != 16 || (header.ColorType != 2 && header.ColorType != 6)))
                 throw new InvalidOperationException("NormalMap sources must remain authored 8- or 16-bit RGB/RGBA PNGs; grayscale and indexed input are unsupported.");
             UvCoverageRasterizer.ValidateSize(header.Width, header.Height);
-            // Coverage and padding use encoded source dimensions. Unity applies the copied mip,
-            // compression, NPOT and per-platform size settings to the newly generated PNG.
+            // Coverage and padding use encoded source dimensions; Unity applies the copied mip, compression, NPOT and per-platform size settings to
+            // the new PNG.
             return importer;
         }
 
@@ -57,13 +60,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 throw new InvalidOperationException("Normal sampling requires a NormalMap importer and no mixed normal/colour/data uses; original retained.");
             if (!hasNormal && importer.textureType == TextureImporterType.NormalMap)
                 throw new InvalidOperationException("NormalMap textures used as colour or data are unsupported; original retained.");
-            if (semantics.Any(s => s != TextureSemantics.Color && s != TextureSemantics.Data && s != TextureSemantics.Normal))
-                throw new InvalidOperationException("Unknown texture semantics; original retained.");
+            // Unity scales each smaller mip's alpha by how much of the whole image passes the cutoff, unused areas included. Without transparency it
+            // passes everywhere.
+            if (importer.mipmapEnabled && importer.mipMapsPreserveCoverage && group.ActiveUses.Any(u => (u.Sampling.Channels & TextureChannels.A) != 0) &&
+                !(ChannelFormats.AlphaIsTheFiles(importer) && (importer.alphaSource == TextureImporterAlphaSource.None || !importer.DoesSourceTextureHaveAlpha())))
+                throw new InvalidOperationException(PreservesCoverage);
             return importer;
         }
 
-        // withoutStandalone leaves out the Standalone platform settings, which a channel format change replaces. ignoreReadable leaves
-        // out Read/Write, which generated copies turn off (see DropReadable).
+        // withoutStandalone: without the Standalone platform settings, which a channel format change replaces. ignoreReadable: without Read/Write,
+        // which generated copies turn off (see DropReadable).
         public static string SettingsFingerprint(TextureImporter importer, bool withoutStandalone = false, bool ignoreReadable = false)
         {
             var settings = new TextureImporterSettings();
@@ -78,9 +84,20 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 JsonUtility.ToJson(importer.GetPlatformTextureSettings("Android"));
         }
 
-        // A readable texture keeps a CPU copy in the uploaded avatar that nothing on an avatar reads (shaders sample the GPU copy), so a
-        // generated copy turns Read/Write off: the same texture, less RAM for everyone who loads the avatar. Reimports when it changes;
-        // true then (the .meta changed).
+        // "Remove PSD Matte" is in no public settings type. Named only where on, so other copies keep their names.
+        internal static string Matte(TextureImporter importer)
+        {
+            if (!importer.assetPath.EndsWith(".psd", StringComparison.OrdinalIgnoreCase)) return "";
+            using (var serialized = new SerializedObject(importer)) return serialized.FindProperty("m_PSDRemoveMatte")?.boolValue == true ? "|matte" : "";
+        }
+
+        // Settings two files must share to import to the same texture on this target. SettingsFingerprint names cached files, so it cannot take in
+        // the iOS override.
+        internal static string DuplicateKey(TextureImporter importer, BuildTarget target, bool ignoreReadable = false) => SettingsFingerprint(importer, ignoreReadable: ignoreReadable) + Matte(importer) +
+            (target == BuildTarget.iOS ? "|" + JsonUtility.ToJson(importer.GetPlatformTextureSettings("iPhone")) : "");
+
+        // Read/Write keeps a CPU copy in the upload that nothing on an avatar reads (shaders sample the GPU copy): off means less RAM for everyone
+        // who loads the avatar. True: changed and reimported (the .meta changed).
         internal static bool DropReadable(TextureImporter importer)
         {
             if (!importer.isReadable) return false;
@@ -105,9 +122,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             destination.SetPlatformTextureSettings(source.GetDefaultPlatformTextureSettings());
             foreach (string platform in new[] { "Standalone", "Android" })
                 destination.SetPlatformTextureSettings(source.GetPlatformTextureSettings(platform));
-            // Unity 2022.3's public platform setter normalizes legacy BC6H/BC7 quality flags.
-            // Copy only the platform-settings subtree to preserve them and other stored overrides.
-            // This serialized field is version-dependent; absence fails closed, never edits the source.
+            // Unity 2022.3's public platform setter normalizes legacy BC6H/BC7 quality flags; copying the platform-settings subtree preserves them
+            // and other stored overrides. The serialized field is version-dependent: absence fails closed, never edits the source. "Remove PSD Matte"
+            // is in no public settings type either.
             using (var original = new SerializedObject(source))
             using (var generated = new SerializedObject(destination))
             {
@@ -115,6 +132,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 if (platforms == null || generated.FindProperty("m_PlatformSettings") == null)
                     throw new InvalidOperationException("This Unity version's platform-settings schema is unsupported.");
                 generated.CopyFromSerializedProperty(platforms);
+                if (original.FindProperty("m_PSDRemoveMatte") is SerializedProperty matte) generated.CopyFromSerializedPropertyIfDifferent(matte);
                 generated.ApplyModifiedPropertiesWithoutUndo();
             }
         }
@@ -138,27 +156,24 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         }
     }
 
-    // A PC texture Unity compresses to DXT5 (BC3) stores its colour in the same block format as BC1, plus a
-    // separate alpha block. When no shader reading the texture uses alpha, or its alpha is 255 in every texel (DXT5 then
-    // decodes it to exactly 1, as BC1 does; GenerationCoordinator decides that), BC1 keeps that colour at half the size.
-    // A linear texture read only through .r becomes BC4 instead (from DXT5 or DXT1), which stores its one channel
-    // more precisely than a BC1/BC3 colour channel; from DXT1 that is the same size, so it is a quality gain only.
-    // An uncompressed (RGBA32, ARGB32 or RGB24) linear texture read only through .r becomes R8: the same red bytes, a quarter or
-    // a third of the size. A PC texture Unity imports as BC7 ("Compressed (High Quality)") stores the same colour at 8 bits per
-    // texel, so the same opaque-colour rule would halve it — but BC7's extra endpoint precision is what a very smooth gradient
-    // shows, and the owner's check on real avatar art found the banding visible, so that narrowing is OPT-IN only
-    // (NarrowBc7, off by default) and BC7 imports are otherwise left exactly as authored. Crunched and Android imports, normal
-    // maps and the other uncompressed formats never change.
+    // PC only.
+    // - DXT5 (BC3) to BC1: same colour block format without the alpha block, half the size. When no shader reads the alpha, or it is 255 in every
+    //   texel (DXT5 decodes that to exactly 1, as BC1 does; GenerationCoordinator decides).
+    // - Linear texture read only through .r, DXT5 or DXT1, to BC4: more precise than a BC1/BC3 colour channel; from DXT1 the same size, a quality
+    //   gain only.
+    // - Uncompressed (RGBA32, ARGB32, RGB24) linear texture read only through .r to R8: same red bytes, a quarter or a third of the size.
+    // - BC7 ("Compressed (High Quality)", 8 bits per texel) to BC1 would halve it, but its extra endpoint precision shows in very smooth gradients;
+    //   the owner's check on real avatar art found the banding visible. OPT-IN only (NarrowBc7, off by default); otherwise BC7 stays as authored.
+    // Crunched and Android imports, normal maps and other uncompressed formats never change.
     internal static class ChannelFormats
     {
-        // Opt-in BC7 -> BC1 for opaque colour textures. Set once per build from the avatar's component, and part of the cache
-        // recipe, so verdicts decided under one setting are never reused under the other.
+        // Opt-in BC7 to BC1 for opaque colour textures. Set once per build from the component; part of the cache recipe, so verdicts are never reused
+        // under the other setting.
         internal static bool NarrowBc7;
 
-        // Textures the component's Exclude Textures From Narrowing list names, by asset GUID: the opt-in BC7 -> BC1 step
-        // skips them, so one texture whose gradients band keeps BC7 while the rest narrow. Set once per build from the
-        // component. The default DXT5 -> BC1 step is unaffected: it is exact for opaque colour. Callers pass the verdict in
-        // (narrowExcluded) because the importer they ask about is often a generated copy of the source the list names.
+        // Asset GUIDs from the component's Exclude Textures From Narrowing list, set once per build: the opt-in BC7 to BC1 step skips them, for
+        // textures whose gradients band. The default DXT5 to BC1 step is unaffected: exact for opaque colour. Callers pass the verdict in
+        // (narrowExcluded), because their importer is often a generated copy of the listed source.
         internal static HashSet<string> NarrowExcludedGuids;
 
         internal static bool NarrowExcluded(Texture texture)
@@ -166,6 +181,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (NarrowExcludedGuids == null || !texture || NarrowExcludedGuids.Count == 0) return false;
             string guid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(texture));
             return !string.IsNullOrEmpty(guid) && NarrowExcludedGuids.Contains(guid);
+        }
+
+        // A texture that takes a listed one's place is listed too.
+        internal static void ListAlso(Texture listed, Texture also)
+        {
+            if (!NarrowExcluded(listed)) return;
+            string guid = AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(also));
+            if (guid.Length > 0) NarrowExcludedGuids.Add(guid);
         }
 
         public static TextureImporterFormat? Choose(TextureImporter importer, TextureChannels read, bool narrowExcluded = false)
@@ -176,15 +199,18 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (Uncompressed(format)) return redOnly ? TextureImporterFormat.R8 : (TextureImporterFormat?)null;
             if (format == TextureImporterFormat.DXT1) return redOnly ? TextureImporterFormat.BC4 : (TextureImporterFormat?)null;
             if (format == TextureImporterFormat.DXT5) return redOnly ? TextureImporterFormat.BC4 : TextureImporterFormat.DXT1;
-            // BC7 is Unity's "Compressed (High Quality)" on PC: 8 bits per texel for opaque colour. BC1 carries the same colour
-            // at 4 bits, so a texture whose alpha nothing reads halves. Opt-in (see NarrowBc7); the render comparison in
-            // ChannelFormatTests bounds how much precision that costs.
+            // BC7 is 8 bits per texel for opaque colour, BC1 4. Opt-in (see NarrowBc7); the render comparison in ChannelFormatTests bounds the
+            // precision cost.
             if (format == TextureImporterFormat.BC7 && NarrowBc7 && !narrowExcluded) return redOnly ? TextureImporterFormat.BC4 : TextureImporterFormat.DXT1;
             return null;
         }
 
-        // True when the chosen format shrinks the stored size (a DXT5 source, an opted-in BC7 one, or an uncompressed source),
-        // which alone can justify a replacement.
+        // Imported alpha is the file's own, so an opaque file gives an opaque texture. Settings can make it from the brightness or another channel
+        // instead.
+        internal static bool AlphaIsTheFiles(TextureImporter importer) =>
+            importer.alphaSource != TextureImporterAlphaSource.FromGrayScale && importer.swizzleA == TextureImporterSwizzle.A;
+
+        // The chosen format shrinks the stored size (DXT5, opted-in BC7 or uncompressed source), which alone can justify a replacement.
         public static bool Shrinks(TextureImporter importer, bool narrowExcluded = false)
         {
             var format = Current(importer);
@@ -194,7 +220,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         private static bool Uncompressed(TextureImporterFormat format) =>
             format == TextureImporterFormat.RGBA32 || format == TextureImporterFormat.ARGB32 || format == TextureImporterFormat.RGB24;
 
-        private static TextureImporterFormat Current(TextureImporter importer)
+        internal static TextureImporterFormat Current(TextureImporter importer)
         {
             var standalone = importer.GetPlatformTextureSettings("Standalone");
             return standalone.overridden ? standalone.format : importer.GetAutomaticFormat("Standalone");
@@ -408,6 +434,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     if (type == "IHDR")
                         foreach (var chunk in chunks) output.Write(chunk, 0, chunk.Length);
                     p += count;
+                    if (type == "IEND") break; // Whatever follows it in the file is not PNG.
                 }
                 return output.ToArray();
             }
@@ -417,8 +444,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         {
             info = Inspect(bytes);
             if (info.BitDepth == 16) return Decode16(bytes, info);
-            // Decode encoded samples without colour-profile interpretation or legacy gAMA conversion.
-            // This changes only an in-memory copy. Exact metadata goes back on the generated PNG.
+            // Decodes samples without colour-profile interpretation or legacy gAMA conversion. Only in memory; exact metadata goes back on the
+            // generated PNG.
             byte[] raw = info.ColourMetadata.Count == 0 ? bytes : WithColourMetadata(bytes, Array.Empty<byte[]>());
             var decoded = new Texture2D(2, 2, TextureFormat.RGBA32, false, true);
             try
@@ -430,8 +457,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             finally { UnityEngine.Object.DestroyImmediate(decoded); }
         }
 
-        // A non-interlaced 16-bit PNG (validated by Inspect), each sample rounded to 8 bits as round(v / 257): Unity
-        // imports 16-bit PNGs this way before compressing them (an 8-bit copy rounded so compresses to identical bytes).
+        // Non-interlaced 16-bit PNG (validated by Inspect), each sample round(v / 257): Unity imports 16-bit PNGs this way before compressing (an
+        // 8-bit copy rounded so compresses to identical bytes).
         private static Color32[] Decode16(byte[] bytes, PngInfo info)
         {
             int channels = info.ColorType == 0 ? 1 : info.ColorType == 2 ? 3 : info.ColorType == 4 ? 2 : 4;
@@ -446,8 +473,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 if (type == "IEND") break;
             }
             var raw = new byte[checked((stride + 1) * info.Height)];
-            // DeflateStream skips the zlib adler32 trailer: only Unity-imported sources reach here, and Unity
-            // already validated the stream's checksum when it imported the texture.
+            // DeflateStream skips the zlib adler32 trailer: only Unity-imported sources reach here, whose checksum Unity validated on import.
             using (var zlib = new System.IO.Compression.DeflateStream(new MemoryStream(compressed.GetBuffer(), 2, (int)compressed.Length - 2),
                 System.IO.Compression.CompressionMode.Decompress))
             {
@@ -489,18 +515,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
         }
 
-        // Whether re-encoding the pixels the tool read, with the source's own import settings, imports to exactly the
-        // texture data Unity builds from the source on the active platform. A 16-bit PNG is read rounded and a
-        // flattened source (PSD, TGA...) at Unity's own 8 bits; either way the copy must reproduce the imported
-        // texture before anything derived from those pixels is used. The temporary copy lives in folder for the call.
-        internal static bool ImportMatches(Texture2D source, Color32[] pixels, PngInfo info, string folder)
+        // Whether re-encoding the read pixels with the source's import settings imports to exactly Unity's texture data for the source on the active
+        // platform. A 16-bit PNG is read rounded, a flattened source (PSD, TGA...) at Unity's own 8 bits; the copy must reproduce the imported
+        // texture before anything derived from those pixels is used. The temporary copy lives in folder for the call. Null: nothing to compare (the
+        // copy did not import, or a texture gave no data); asked again.
+        internal static bool? ImportMatches(Texture2D source, Color32[] pixels, PngInfo info, string folder)
         {
-            if (!source || pixels == null || info.Width <= 0 || info.Height <= 0 || pixels.Length < info.Width * info.Height) return false;
-            string path = AssetDatabase.GetAssetPath(source);
-            string key = "Arclight.Optimizer.ImportMatch." + FingerprintService.Version + "." +
-                FingerprintService.FileHash(path) + "|" + FingerprintService.ImporterHash(source) + "|" + EditorUserBuildSettings.activeBuildTarget;
-            // SessionState, like the pixel signature: the probe (temp import plus raw-data compare) would otherwise
-            // rerun after every domain reload and in every batch build. The key pins source bytes, importer and target.
+            if (!source || pixels == null || info.Width <= 0 || info.Height <= 0 || pixels.Length < info.Width * info.Height) return null;
+            string path = AssetDatabase.GetAssetPath(source), key = MatchKey(source);
             string stored = SessionState.GetString(key, "");
             if (stored.Length == 1) return stored[0] == '1';
             string meta = GenerationCoordinator.CopiedImporterMeta(path + ".meta", "AvatarTextureOptimizer:importmatch");
@@ -512,12 +534,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 File.WriteAllText(temp + ".meta", meta, new System.Text.UTF8Encoding(false));
                 AssetDatabase.ImportAsset(temp, ImportAssetOptions.ForceSynchronousImport);
                 var copy = AssetDatabase.LoadAssetAtPath<Texture2D>(temp);
-                // An empty raw-data array (an imported-state edge, not a comparison) must never count as a match.
-                var copyData = copy ? copy.GetRawTextureData() : null;
-                var sourceData = source.GetRawTextureData();
-                bool match = copy && copy.format == source.format && copy.width == source.width && copy.height == source.height &&
-                    copy.mipmapCount == source.mipmapCount && sourceData.Length > 0 && copyData != null && copyData.Length > 0 &&
-                    copyData.SequenceEqual(sourceData);
+                if (!copy) return null;
+                byte[] copyData = copy.GetRawTextureData(), sourceData = source.GetRawTextureData();
+                if (copyData.Length == 0 || sourceData.Length == 0) return null;
+                bool match = copy.format == source.format && copy.width == source.width && copy.height == source.height &&
+                    copy.mipmapCount == source.mipmapCount && copyData.SequenceEqual(sourceData);
                 SessionState.SetString(key, match ? "1" : "0");
                 return match;
             }
@@ -529,13 +550,23 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
 
-        // For a 16-bit PNG source: whether an 8-bit copy rounded as Decode16 reads it imports to the same texture data.
-        internal static bool RoundedImportMatches(Texture2D source, string folder)
+        // SessionState: the probe (temp import plus raw-data compare) would otherwise rerun after every domain reload and in every batch build. The
+        // key pins source bytes, importer and target. Not kept longer: the answer also depends on the Unity version and on what other tools do to an
+        // import.
+        private static string MatchKey(Texture2D source) => "Arclight.Optimizer.ImportMatch." + FingerprintService.Version + "." +
+            FingerprintService.FileHash(AssetDatabase.GetAssetPath(source)) + "|" + FingerprintService.ImporterHash(source) + "|" + EditorUserBuildSettings.activeBuildTarget;
+
+        // A difference ImportMatches found before; asking it anew needs the source's pixels, which are slow to read.
+        internal static bool KnownMismatch(Texture2D source) => SessionState.GetString(MatchKey(source), "") == "0";
+
+        // 16-bit PNG source: whether an 8-bit copy rounded as in Decode16 imports to the same texture data.
+        internal static bool? RoundedImportMatches(Texture2D source, string folder)
         {
             string path = AssetDatabase.GetAssetPath(source);
-            if (!SourceImages.IsPng(path)) return true; // Flattened sources are proved by ImportMatches with their own pixels.
-            // The IHDR answers the bit-depth question in 33 bytes; only a real 16-bit source reads and hashes the file.
+            if (!SourceImages.IsPng(path)) return true; // ImportMatches proves deep flattened sources with their own pixels.
+            // The IHDR tells the bit depth in 33 bytes; only a real 16-bit source is read and hashed.
             if (InspectHeader(path).BitDepth != 16) return true;
+            if (SessionState.GetString(MatchKey(source), "") is string known && known.Length == 1) return known == "1";
             var bytes = File.ReadAllBytes(LongPath.For(path));
             var info = Inspect(bytes);
             if (info.BitDepth != 16) return true;
@@ -556,7 +587,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
     }
     internal static class BackgroundValueDetector
     {
-        // Sample the UV coverage before padding, so authored grey padding cannot dominate the fill.
+        // UV coverage before padding, so authored grey padding cannot dominate the fill.
         public static Color32? DetectUsed(Color32[] pixels, bool[] sampled) =>
             sampled.Any(used => used) ? MostCommon(pixels, i => sampled[i]) : (Color32?)null;
 
@@ -568,8 +599,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return MostCommon(pixels, i => !preserved[i]);
         }
 
-        // Most common colour among protected texels that touch a cleared texel (4-neighbour), i.e. the
-        // island edges. Null when no protected texel touches a cleared one.
+        // Most common colour among protected texels touching a cleared one (4-neighbour): the island edges. Null when none does.
         public static Color32? DetectEdge(Color32[] pixels, bool[] preserved, int width, int height)
         {
             bool Edge(int i)
@@ -586,7 +616,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         private static Color32 MostCommon(Color32[] pixels, Func<int, bool> include)
         {
-            // Quantize RGB only; keep exact alpha and choose an existing RGBA tuple, not independent channel averages.
+            // Quantizes RGB only; keeps exact alpha and an existing RGBA tuple, not independent channel averages.
             var counts = new int[1 << 20];
             var representatives = new uint[1 << 20];
             for (int i = 0; i < pixels.Length; i++)

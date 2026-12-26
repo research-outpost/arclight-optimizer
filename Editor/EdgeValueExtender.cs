@@ -3,13 +3,12 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    /// <summary>Copies original protected edge values into the extra resolution-based padding band.</summary>
+    /// <summary>Copies original protected edge values into the resolution-based padding band.</summary>
     internal static class EdgeValueExtender
     {
 
-        // available is also the visited set. Original protected texels remain unavailable to overwrite.
-        // Scratch buffers may be reused across calls (candidates of one texture): Extend fully re-derives
-        // output and scratch state from source/mask every time.
+        // available is also the visited set. Original protected texels are never overwritten. Reusable across calls (candidates of one texture):
+        // Extend re-derives output and scratch state from source/mask every time.
         internal sealed class Scratch
         {
             internal bool[] Available = System.Array.Empty<bool>();
@@ -101,7 +100,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         private static int ExtendRectangle(Color32[] source, Color32[] output, bool[] protectedMask,
             int width, int height, int radiusX, int radiusY, bool repeatX, bool repeatY, WorkBudget budget, Scratch scratch)
         {
-            // This set starts with only original protected perimeter texels and grows in two separable passes.
+            // Starts with the original protected perimeter texels only, grows in two separable passes.
             var available = scratch.Available;
             for (int i = 0; i < protectedMask.Length; i++)
             {
@@ -210,8 +209,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         private static int Mod(int index, int size) => ((index % size) + size) % size;
 
-        // Only the Cancel button: every pass is linear in the texture (each texel is queued at most once), and the texture is
-        // already limited to 16 megapixels, so no time limit is needed and the outcome never depends on the machine.
+        // Only the Cancel button: every pass is linear (each texel queued at most once) and the texture limited to 16 megapixels, so no time limit is
+        // needed and the outcome never depends on the machine.
         private sealed class WorkBudget
         {
             private readonly Action cancel;

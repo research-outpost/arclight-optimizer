@@ -3,8 +3,8 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer
 {
-    // Opt-in resolution cap for build copies of the avatar's textures. Values are the pixel cap itself, so the
-    // inspector's dropdown and the importer's maxTextureSize are the same number; Off keeps every authored size.
+    // Opt-in cap for build copies of the avatar's textures. Values are the pixel cap itself: the inspector's dropdown and the importer's
+    // maxTextureSize are the same number. Off keeps every authored size.
     public enum TextureSizeCap
     {
         Off = 0,
@@ -13,7 +13,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer
         Size4096 = 4096
     }
 
-    // Values are the pixel cap itself, so the inspector's dropdown and the importer's maxTextureSize are the same number.
+    // Values are the pixel cap itself: the inspector's dropdown and the importer's maxTextureSize are the same number.
     public enum MenuIconCap
     {
         Off = 0,
@@ -22,14 +22,29 @@ namespace ResearchOutpost.AvatarTextureOptimizer
         Size256 = 256
     }
 
-    // The Arclight Optimizer component: one per avatar root, one toggle per feature. The class name and
-    // script GUID stay from the texture-only releases so existing avatars keep their component.
+    // How far Compact Textures may change a texel, in levels of 255 from Unity's import. Standard has no such limit: it goes by distance from the
+    // source image.
+    public enum CompactStrength
+    {
+        Standard = 0,
+        Gentle = 1
+    }
+
+    // What the states of the FX animator do with what they leave out. The names are what the panel shows.
+    public enum WriteDefaults
+    {
+        LeaveAsIs = 0,
+        AllOn = 1,
+        AllOff = 2
+    }
+
+    // One per avatar root. Class name and script GUID stay from the texture-only releases so existing avatars keep their component.
     [DisallowMultipleComponent]
     [AddComponentMenu("Arclight/Arclight Optimizer")]
     public sealed class AvatarTextureOptimizer : MonoBehaviour, INDMFEditorOnly
     {
-        // Every lossless feature is always on. These are not serialized, so values saved by earlier versions (where
-        // they were toggles) are ignored; only tests switch them off, on the object they build directly.
+        // Always on. Not serialized, so values saved by earlier versions (when they were toggles) are ignored; only tests switch them off, on the
+        // object they build directly.
         [System.NonSerialized] public bool optimizeTextures = true;
         [System.NonSerialized] public bool mergeDuplicates = true;
         [System.NonSerialized] public bool optimizeMeshes = true;
@@ -48,38 +63,49 @@ namespace ResearchOutpost.AvatarTextureOptimizer
             return 32;
         }
         public const string OutputFolder = "Assets/Arclight/Optimizer/Cache";
-        [Tooltip("Attempt unsupported texture fields using UV0 and property tiling/offset. Incorrect sampling assumptions can cause rendering artifacts.")]
+        [Tooltip("Also optimizes textures on shaders Arclight does not know, by guessing how they are placed on the mesh. Cost: a wrong guess can show seams or missing parts, so look at the avatar before uploading. Shaders Arclight knows are never affected.")]
         public bool allowUnsupportedShaders;
-        [Tooltip("Keep the blend shapes MMD dance worlds animate on the Body mesh, so the face still moves in those worlds, and the first three FX layers, which those worlds switch off. Turn off to let Arclight optimize both.")]
+        [Tooltip("Keeps your avatar's face moving in MMD dance worlds. For that, Arclight leaves the face shapes on the Body mesh and the first three FX layers alone. Turn it off to let Arclight optimize both. Cost of turning it off: the face no longer moves in MMD worlds, and some toggles may stop working there.")]
         public bool keepMmdShapes = true;
-        [Tooltip("Give every skinned mesh the Hips as root bone and one bounding box sized to everything the avatar can reach, so meshes never vanish in close-ups and meshes that differed only by bounds can merge.")]
+        [Tooltip("Keeps contact receivers and PhysBone parameters that nothing on the avatar uses. Those of common haptics and shock apps always stay. Turn it on if another app reads them over OSC; while it is off, that app gets nothing from them. Cost: a few more components on the avatar.")]
+        public bool keepOscParameters;
+        [Tooltip("For toggles that stick or snap back, often from mixed Write Defaults. Either choice evens out the FX animator: what a toggle leaves out goes back to how the avatar starts. If that would break something, it changes nothing and the report says why. If unsure, take All On. Cost: values meant to stay go back too; the report names the layers. With All Off, the face may not move in MMD dance worlds. Does nothing if VRCFury builds the avatar.")]
+        public WriteDefaults writeDefaults;
+        [Tooltip("Gives all skinned meshes one shared bounding box, so nothing vanishes up close and more meshes can merge. Cost: meshes just outside your view may still be drawn, and where see-through meshes overlap, a different one may be in front. The box can be larger than before, which can lower the performance rank. Excluded meshes, meshes with Cloth or with particles coming from them, and meshes on stretching, scaled or constrained bones keep their own box.")]
         public bool unifiedBounds;
-        [Tooltip("Objects Arclight leaves alone, with everything under them: no renderer, mesh, material, texture, bone, PhysBone, contact, particle or audio change or removal. Use it if an automatic decision is ever wrong for an object.")]
+        [Tooltip("Objects Arclight leaves alone, with everything under them. Nothing on them is changed or removed: no mesh, material, texture, bone, PhysBone, contact, particle or audio. Use it if Arclight ever gets an object wrong.")]
         public System.Collections.Generic.List<Transform> exclude = new System.Collections.Generic.List<Transform>();
-        [Tooltip("Cap build copies of the avatar's textures at 1024, 2048 or 4096 pixels, or keep the authored size (Off). Textures above the cap are resampled by Unity's importer in a build copy, so they look softer when displayed large; a copy is used only when its measured bundle is smaller.")]
+        [Tooltip("PC only. Often the largest saving if your textures are large, in download and texture memory. Makes larger textures this size in the build. Cost: they look softer when displayed large. Off keeps every texture at its full size.")]
         public TextureSizeCap textureSizeCap;
-        [Tooltip("Textures the Texture Size Cap keeps at their authored size. Use it for one texture that looks too soft once capped, without exempting the object it sits on: every other Arclight optimization still applies to it.")]
+        [Tooltip("Texture Size Cap and Shrink Smooth Textures leave these textures at their full size. Use it for a texture that looks too soft. Every other optimization still applies to it.")]
         public System.Collections.Generic.List<Texture2D> textureSizeCapExclude = new System.Collections.Generic.List<Texture2D>();
-        [Tooltip("Cap expression-menu icon build copies at 64, 128 or 256 pixels. Icons are drawn small in VRChat's menu, so a cap usually looks the same and cuts their bundle cost several-fold.")]
+        [Tooltip("Makes larger icons of the expression menu this size in the build. VRChat draws them small, so it usually looks the same. Cost: they look slightly softer when the menu is displayed large. Off keeps every icon at its full size.")]
         public MenuIconCap menuIconCap;
-        [Tooltip("Narrow opaque colour textures that Unity imports as BC7 (\"Compressed (High Quality)\") to BC1, at half their size. Very smooth gradients can band; look at the built avatar before uploading. Normal maps, textures whose alpha is read, and every other format are never narrowed.")]
+        [Tooltip("PC only. Stores colour textures without transparency in half the space, when they are set to High Quality (BC7). Cost: very smooth gradients can show bands, so look closely before uploading. Normal maps and textures whose transparency is used are never changed.")]
         public bool narrowOpaqueTextures;
-        [Tooltip("Textures Narrow Opaque Textures keeps in BC7. Use it for one texture whose gradients band, without turning the option off for the avatar. The lossless DXT5 to BC1 step is unaffected.")]
+        [Tooltip("Narrow Opaque Textures leaves these textures in High Quality (BC7). Use it for a texture whose gradients show bands.")]
         public System.Collections.Generic.List<Texture2D> narrowOpaqueExclude = new System.Collections.Generic.List<Texture2D>();
-        [Tooltip("Halve textures that look the same at half the size (soft masks, flat colours). The full-size mip level is dropped; nothing is compressed again. Only a close look can differ, by a few levels of 255. PC only.")]
+        [Tooltip("PC only. Saves mostly texture memory (VRAM). Halves textures that look the same at half the size, like soft masks, and does it again while they still do (down to 128 px). Cost: up close, colours can be very slightly off. Normal maps are never changed.")]
         public bool shrinkSmoothTextures;
-        [Tooltip("Save texture memory (VRAM) by moving the used parts of half-empty textures closer together, so those textures take at least a fifth less. The download changes little. Large textures stay exact up close; seams can show faintly from a distance. lilToon and Standard, PC only.")]
+        [Tooltip("PC only, for lilToon, lilSSAO and Standard. Saves texture memory (VRAM); the download changes little. Moves the used parts of half-empty textures closer together, so those textures take at least a fifth less memory. Cost: seams can show faintly from a distance, and small masks are compressed again.")]
         public bool repackTextures;
-        [Tooltip("Make textures download smaller by reusing compressed blocks that look almost the same. Size, format and texture memory stay the same; most colours shift by a few levels of 255 at most, single dots in busy patterns by more. Look at smooth skin close up before uploading. PC only.")]
+        [Tooltip("PC only. Try this before Texture Size Cap. Makes textures download smaller by reusing parts that look almost the same. Their size in pixels and their texture memory stay the same. Cost: small colour changes, in a few spots clearly more. Check skin and hands close up before uploading. Normal maps are never changed.")]
         public bool compactTextures;
-        [Tooltip("Remove triangles whose texture is fully transparent, so they no longer count or draw. Faint edges they showed from a distance, and shadows they cast, go too. lilToon cutout and transparent materials, PC only.")]
+        [Tooltip("Standard saves the most, at the cost named above. Gentle keeps a bit more than half of that saving, and no colour in any texture shifts by more than 1 level of 255. One exception: a shadow cast by see-through parts can get a small patch that is slightly darker.")]
+        public CompactStrength compactStrength;
+        [Tooltip("PC only, for lilToon cutout and transparent materials. Removes triangles whose texture is fully transparent. Cost: faint edges they showed from a distance, and shadows they cast, go too.")]
         public bool removeTransparentTriangles;
-        [Tooltip("Round vertex positions, normals, UVs, computed vertex colours and bone weights to steps too small to see (no vertex moves more than about 0.003 mm, or 0.03 mm in a pose), so meshes and blend shapes compress better. PC only.")]
+        [Tooltip("PC only. Rounds the numbers in your meshes to steps too small to see, so they download smaller. Cost: tiny shifts. In our tests no point moved more than about 0.003 mm, or 0.04 mm in a pose.")]
         public bool trimMeshPrecision;
-        [Tooltip("Re-encode uncompressed (PCM) audio clips as Vorbis in the built avatar. Cuts music and voice lines by roughly an order of magnitude; the sound changes by the codec's loss.")]
+        [Tooltip("Makes dances, long AFK animations and the like download smaller, by removing keys the movement passes through anyway. Cost: a joint can turn by up to about 0.1 degrees, and planted feet can shift by a millimetre or two. Fingers and faces are never changed.")]
+        public bool thinDances;
+        [Tooltip("Compresses uncompressed audio in the build to roughly a fifth of its size; short clips shrink less. Cost: some sound quality, which you set with Audio Quality.")]
         public bool compressAudio;
         [Range(0f, 1f)]
-        [Tooltip("Vorbis quality for Compress Audio. 0.7 is a good size/quality trade; 1 is transparent for most material.")]
+        [Tooltip("0 is the smallest, 1 sounds the best. 0.7 is a good balance; at 1 most clips sound like the original.")]
         public float audioQuality = 0.7f;
+
+        // Unity draws a component's enabled checkbox only when it has one of these messages.
+        private void Start() { }
     }
 }

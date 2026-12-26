@@ -8,36 +8,48 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Expression menu icons the texture scan never sees (they are not on materials). Outfits often carry the same icon file
-    // under another name; every control then points at one of them and the copies are not uploaded. Only icons whose files
-    // are byte-identical and whose import settings are identical merge, so each imports to the same texture; PNG icons that
-    // were saved again (different bytes) also merge when they decode to the same pixels, alpha kind and colour metadata
-    // with identical import settings and imported size, the rule duplicate textures on materials merge under. The menu tree
-    // is copied for the build first (the source menus are never edited); nothing changes when it cannot be read.
-    // Every icon also gets an optimized build copy when one measures smaller (MenuIconOptimizer: mips dropped, an opaque
-    // icon narrowed, and maxIconSize > 0 capping the resolution; 0 keeps the authored size). An icon whose file bytes and
-    // import settings match a material texture already on the avatar points at that texture instead of carrying its own copy,
-    // and an icon a material uses itself stays as it is: that texture ships anyway. So this runs once the material textures
-    // are final; before generation and cropping, a texture that is about to be replaced would count as shipping.
+    // Expression menu icons, which the texture scan never sees (not on materials). Outfits often carry one icon under several names; every control
+    // then points at one copy. Icons merge when file bytes and import settings are identical; PNGs saved again (different bytes) also when they
+    // decode to the same pixels, alpha kind and colour metadata with identical import settings and imported size (the rule for duplicate material
+    // textures). The menu tree is copied first (source menus are never edited); nothing changes when it cannot be read.
+    // Every icon also gets an optimized copy when one measures smaller (MenuIconOptimizer: mips dropped, opaque narrowed, maxIconSize > 0 caps the
+    // resolution; 0 keeps the authored size). An icon matching a material texture on the avatar (file bytes, import settings) points at it; an icon a
+    // material uses itself stays: it ships anyway. So run once material textures are final; before generation and cropping, a texture about to be
+    // replaced would count as shipping.
     internal static class MenuIconMerger
     {
-        // What the pass did, so the report says which of the three things happened to the menu's icons.
+        // After the material textures are final, before the size cap, which moves a menu control along with the texture it names.
+        internal static Pass Step() => new Direct(nameof(MenuIconMerger), e =>
+        {
+            Result icons;
+            try { icons = Run(e.Avatar.Root, e.Avatar, e.Settings.MenuIconCap); }
+            catch (Exception x) { e.Stopped("Menu icon optimization", "the menu kept its icons", x); return true; }
+            if (icons.Total > 0)
+            {
+                var parts = new List<string>();
+                if (icons.Merged > 0) parts.Add(icons.Merged + " merged onto an identical icon or texture");
+                if (icons.Capped > 0) parts.Add(icons.Capped + " capped at " + e.Settings.MenuIconCap + " px");
+                if (icons.Optimized - icons.Capped > 0) parts.Add((icons.Optimized - icons.Capped) + " optimized without resizing (lighter format)");
+                e.Say("Pointed the expressions menu at " + OptimizationLog.Plural(icons.Total, "build copy", "build copies") + ": " + string.Join("; ", parts) + ".");
+            }
+            // Only the icon copies have a byte figure, and some may have no estimate.
+            if (icons.BeforeBytes > icons.AfterBytes)
+                e.Saved("Menu icons", icons.BeforeBytes - icons.AfterBytes, OptimizationLog.Plural(icons.Optimized - icons.Unmeasured, "icon build copy measured", "icon build copies measured"), icons.Unmeasured);
+            return icons.Total > 0;
+        });
+
         internal sealed class Result { public int Total, Merged, Optimized, Capped, Unmeasured; public long BeforeBytes, AfterBytes; }
 
         internal static Result Run(GameObject root, AvatarAnalysis analysis, int maxIconSize = 0)
         {
             var result = new Result();
-            var descriptor = root.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().Name == "VRCAvatarDescriptor");
-            if (!descriptor) return result;
-            Object menu;
-            using (var serialized = new SerializedObject(descriptor)) menu = serialized.FindProperty("expressionsMenu")?.objectReferenceValue;
+            var menu = Descriptor.Menu(root);
             if (!menu) return result;
 
             var menus = new List<Object>();
             if (!Collect(menu, menus)) return result;
-            // The same art often ships once as a material texture and again as a menu icon. Both are plain Texture2D
-            // references, so an icon whose file bytes and import settings match a texture the materials already use points
-            // at that texture and its own copy is not uploaded.
+            // The same art often ships as material texture and menu icon. Both are plain Texture2D references, so an icon with the same file bytes
+            // and import settings points at the material's texture.
             var materialTextures = root.GetComponentsInChildren<Renderer>(true)
                 .SelectMany(r => r.sharedMaterials).Concat(analysis.AnimatedObjectValues.OfType<Material>()).Where(m => m).Distinct()
                 .SelectMany(m => m.GetTexturePropertyNames().Select(m.GetTexture)).OfType<Texture2D>()
@@ -55,8 +67,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 string key = Identity(icon);
                 if (key != null && onMaterials.TryGetValue(key, out var shared)) keeper[icon] = shared;
             }
-            // Re-saved art merges across the two domains too: same import settings and imported size, then the same decoded
-            // pixels. Candidates are grouped by that key first, so the PNG decode is bounded by the few that can match.
+            // Re-saved art across the two domains: same import settings and imported size, then the same decoded pixels. Grouped by that key first to
+            // bound the PNG decodes.
             var candidates = icons.Where(i => !keeper.ContainsKey(i)).Concat(materialTextures).ToList();
             foreach (var group in candidates.GroupBy(DecodedKey).Where(g => g.Key != null && g.Count() > 1))
             {
@@ -72,7 +84,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
             foreach (var group in icons.Where(i => !keeper.ContainsKey(i)).GroupBy(Identity).Where(g => g.Key != null && g.Count() > 1))
                 foreach (var duplicate in group.Skip(1)) keeper[duplicate] = group.First();
-            // Re-encoded copies: among the icons still apart, same import settings and imported size, then the same decoded image.
+            // Re-encoded copies among the icons still apart: same import settings and imported size, then the same decoded image.
             foreach (var group in icons.Where(i => !keeper.ContainsKey(i)).GroupBy(DecodedKey).Where(g => g.Key != null && g.Count() > 1))
             {
                 var kept = new List<Texture2D>();
@@ -82,12 +94,13 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     if (same) keeper[icon] = same; else kept.Add(icon);
                 }
             }
-            // An icon kept for its identical files can itself have merged onto a re-saved copy: they follow it there.
+            // A kept icon can itself have merged onto a re-saved copy: its duplicates follow.
             foreach (var pair in keeper.ToList())
                 if (keeper.TryGetValue(pair.Value, out var last)) keeper[pair.Key] = last;
+            foreach (var pair in keeper) ChannelFormats.ListAlso(pair.Key, pair.Value);
             result.Merged = keeper.Count;
-            // A build copy measures smaller even without a cap: mips are never sampled by the menu, and an opaque icon
-            // narrows from DXT5 to DXT1. Only a kept icon gets one; the icons merged onto it move to the copy with it.
+            // A copy can measure smaller even without a cap: mips dropped, opaque DXT5 narrowed to DXT1. Only a kept icon gets one; icons merged onto
+            // it move along.
             var resized = new Dictionary<Texture2D, Texture2D>();
             foreach (var icon in icons.Where(i => !keeper.ContainsKey(i)))
             {
@@ -95,12 +108,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 if (!copy) continue;
                 resized[icon] = copy;
                 result.Optimized++;
-                // The copies are the only part of this pass with a byte figure: a duplicate that points at one is gone
-                // from the build, but what that is worth is the duplicate's own estimate, which this pass does not take.
-                // A cached copy comes back without fresh estimates, so the memoized measurement is asked for here: it
-                // is the same content-keyed figure the generation pass already paid for.
-                if (before <= 0) BundleSizeEstimator.TryMeasure(AssetDatabase.GetAssetPath(icon), out before);
-                if (after <= 0) BundleSizeEstimator.TryMeasure(AssetDatabase.GetAssetPath(copy), out after);
+                // Only copies have a byte figure: a duplicate pointing at one is worth its own estimate, which this pass does not take.
                 if (before > 0 && after > 0) { result.BeforeBytes += before; result.AfterBytes += after; }
                 else result.Unmeasured++;
                 if (maxIconSize > 0 && copy.width < icon.width) result.Capped++;
@@ -110,44 +118,19 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 foreach (var pair in keeper.ToList())
                     if (resized.TryGetValue(pair.Value, out var copy)) keeper[pair.Key] = copy;
                 foreach (var pair in resized) keeper[pair.Key] = pair.Value;
-                CacheUsage.FlushUsage(); // One save for the whole pass, as the mono pass does.
             }
             if (keeper.Count == 0) return result;
 
-            // Copies of every menu, with submenus pointing at the copies.
-            var copies = menus.ToDictionary(m => m, m => { var copy = Object.Instantiate(m); copy.name = m.name; return copy; });
-            foreach (var copy in copies.Values)
-                using (var serialized = new SerializedObject(copy))
-                {
-                    var iterator = serialized.GetIterator();
-                    while (iterator.Next(true))
-                        if (iterator.propertyType == SerializedPropertyType.ObjectReference && iterator.objectReferenceValue is Object value && value)
-                        {
-                            if (copies.TryGetValue(value, out var sub)) iterator.objectReferenceValue = sub;
-                            else if (value is Texture2D icon && keeper.TryGetValue(icon, out var kept)) iterator.objectReferenceValue = kept;
-                        }
-                    serialized.ApplyModifiedPropertiesWithoutUndo();
-                }
-            using (var serialized = new SerializedObject(descriptor))
-            {
-                serialized.FindProperty("expressionsMenu").objectReferenceValue = copies[menu];
-                serialized.ApplyModifiedPropertiesWithoutUndo();
-            }
+            Journal.Whole(journal => Repoint(root, keeper, journal));
             result.Total = keeper.Count;
             return result;
         }
 
-        // Points every menu texture reference in `map` at its replacement, in this build's own menu copies. A menu that
-        // is still an authored asset is never edited; the cap pass calls this so a texture it capped keeps one upload even
-        // when a menu control also names it (MenuIconMerger may have pointed an icon at a material's texture earlier).
-        // Every texture the avatar's menus name; null when a menu cannot be read.
+        // Null when a menu cannot be read.
         internal static HashSet<Texture2D> Textures(GameObject root)
         {
             var found = new HashSet<Texture2D>();
-            var descriptor = root.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().Name == "VRCAvatarDescriptor");
-            if (!descriptor) return found;
-            Object menu;
-            using (var serialized = new SerializedObject(descriptor)) menu = serialized.FindProperty("expressionsMenu")?.objectReferenceValue;
+            var menu = Descriptor.Menu(root);
             var menus = new List<Object>();
             if (!menu) return found;
             if (!Collect(menu, menus)) return null;
@@ -155,63 +138,27 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return found;
         }
 
-        internal static int Repoint(GameObject root, Dictionary<Texture2D, Texture2D> map)
+        // Points every menu reference to a texture in `map` at its replacement, in new copies of the whole menu tree: menu assets are never edited,
+        // and journal takes back the old tree. The cap pass calls this so a capped texture keeps one upload even when a menu control names it too
+        // (MenuIconMerger may have pointed an icon at a material's texture).
+        internal static int Repoint(GameObject root, Dictionary<Texture2D, Texture2D> map, Journal journal)
         {
-            if (map.Count == 0) return 0;
-            var descriptor = root.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().Name == "VRCAvatarDescriptor");
-            if (!descriptor) return 0;
-            Object menu;
-            using (var serialized = new SerializedObject(descriptor)) menu = serialized.FindProperty("expressionsMenu")?.objectReferenceValue;
-            if (!menu) return 0;
+            var menu = Descriptor.Menu(root);
             var menus = new List<Object>();
-            if (!Collect(menu, menus)) return 0;
-            menu = EnsureCopies(descriptor, menu, menus);
-            menus.Clear();
-            if (!Collect(menu, menus)) return 0;
-            int changed = 0;
-            foreach (var one in menus.Where(one => one))
-                using (var serialized = new SerializedObject(one))
-                {
-                    var iterator = serialized.GetIterator();
-                    while (iterator.Next(true))
-                        if (iterator.propertyType == SerializedPropertyType.ObjectReference &&
-                            iterator.objectReferenceValue is Texture2D icon && map.TryGetValue(icon, out var replacement))
-                        {
-                            iterator.objectReferenceValue = replacement;
-                            changed++;
-                        }
-                    serialized.ApplyModifiedPropertiesWithoutUndo();
-                }
-            return changed;
-        }
-
-        // The build's own copies of the menu tree. An authored menu (or one another plugin saved as an asset) is copied
-        // first, so Arclight never edits a menu asset; a tree the build already owns is used as it is.
-        private static Object EnsureCopies(Component descriptor, Object menu, List<Object> menus)
-        {
-            if (menus.All(one => one && !AssetDatabase.Contains(one))) return menu;
-            var copies = menus.Where(one => one).ToDictionary(one => one, one =>
+            if (!menu || !Collect(menu, menus)) return 0;
+            var copies = menus.ToDictionary(one => one, one =>
             {
                 var copy = Object.Instantiate(one);
                 copy.name = one.name;
                 return copy;
             });
+            int changed = 0;
             foreach (var copy in copies.Values)
-                using (var serialized = new SerializedObject(copy))
-                {
-                    var iterator = serialized.GetIterator();
-                    while (iterator.Next(true))
-                        if (iterator.propertyType == SerializedPropertyType.ObjectReference && iterator.objectReferenceValue is Object value &&
-                            value && copies.TryGetValue(value, out var sub))
-                            iterator.objectReferenceValue = sub;
-                    serialized.ApplyModifiedPropertiesWithoutUndo();
-                }
-            using (var serialized = new SerializedObject(descriptor))
-            {
-                serialized.FindProperty("expressionsMenu").objectReferenceValue = copies[menu];
-                serialized.ApplyModifiedPropertiesWithoutUndo();
-            }
-            return copies[menu];
+                foreach (var field in References.In(copy))
+                    if (copies.TryGetValue(field.objectReferenceValue, out var sub)) field.objectReferenceValue = sub;
+                    else if (field.objectReferenceValue is Texture2D icon && map.TryGetValue(icon, out var replacement)) { field.objectReferenceValue = replacement; changed++; }
+            if (changed > 0) journal.Do(() => Descriptor.SetMenu(root, copies[menu]), () => Descriptor.SetMenu(root, menu));
+            return changed;
         }
 
         private static bool Collect(Object menu, List<Object> into)
@@ -231,38 +178,27 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return true;
         }
 
-        private static IEnumerable<(string Path, Texture2D Texture)> Icons(Object menu)
-        {
-            var found = new List<(string, Texture2D)>();
-            using (var serialized = new SerializedObject(menu))
-            {
-                var iterator = serialized.GetIterator();
-                while (iterator.Next(true))
-                    if (iterator.propertyType == SerializedPropertyType.ObjectReference && iterator.objectReferenceValue is Texture2D icon && icon)
-                        found.Add((iterator.propertyPath, icon));
-            }
-            return found;
-        }
+        private static IEnumerable<(string Path, Texture2D Texture)> Icons(Object menu) =>
+            References.In(menu).Where(f => f.objectReferenceValue is Texture2D).Select(f => (f.propertyPath, (Texture2D)f.objectReferenceValue)).ToList();
 
-        // What re-encoded copies of one PNG icon share before their pixels are compared: every import setting but Read/Write
-        // (see Identity) and the imported size and format. Null for anything that is not a PNG texture file of its own.
+        // What re-encoded copies of one PNG share before their pixels are compared: import settings but Read/Write (see Identity), imported size and
+        // format. Null for anything but a PNG texture file of its own.
         private static string DecodedKey(Texture2D texture)
         {
             string path = AssetDatabase.GetAssetPath(texture);
             if (string.IsNullOrEmpty(path) || !path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) || !AssetDatabase.IsMainAsset(texture) ||
                 !(AssetImporter.GetAtPath(path) is TextureImporter importer) || !File.Exists(LongPath.For(path))) return null;
-            return texture.width + "|" + texture.height + "|" + texture.format + "|" + texture.mipmapCount + "|" + TextureSafety.SettingsFingerprint(importer, ignoreReadable: true);
+            return texture.width + "|" + texture.height + "|" + texture.format + "|" + texture.mipmapCount + "|" + TextureSafety.DuplicateKey(importer, EditorUserBuildSettings.activeBuildTarget, ignoreReadable: true);
         }
 
-        // The file's bytes and every import setting but Read/Write, which changes no pixel: a material's texture can be a
-        // Read/Write-off copy of the icon (ReadableTextureCopies). Null for anything that is not a texture file of its own.
-        // Shared with CookieMerger, which merges identical cookies the same way.
+        // File bytes and every import setting but Read/Write, which changes no pixel: a material's texture can be a Read/Write-off copy of the icon
+        // (ReadableTextureCopies). Null for anything but a texture file of its own. Shared with CookieMerger.
         internal static string Identity(Texture2D texture)
         {
             string path = AssetDatabase.GetAssetPath(texture);
             if (string.IsNullOrEmpty(path) || !AssetDatabase.IsMainAsset(texture) || !(AssetImporter.GetAtPath(path) is TextureImporter importer) || !File.Exists(LongPath.For(path)))
                 return null;
-            return FingerprintService.FileHash(path) + "|" + Path.GetExtension(path).ToLowerInvariant() + "|" + TextureSafety.SettingsFingerprint(importer, ignoreReadable: true);
+            return FingerprintService.FileHash(path) + "|" + Path.GetExtension(path).ToLowerInvariant() + "|" + TextureSafety.DuplicateKey(importer, EditorUserBuildSettings.activeBuildTarget, ignoreReadable: true);
         }
     }
 }

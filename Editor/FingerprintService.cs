@@ -8,10 +8,9 @@ using UnityEditor;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Mono's file APIs in the editor are not long-path aware even when Windows is, so a project or package file whose
-    // full path reaches MAX_PATH (Unity itself imports such files) cannot be opened by name. The \\?\ form lifts that
-    // limit; it needs the absolute, backslash-separated path that Path.GetFullPath returns, and UNC roots take the
-    // \\?\UNC\ form. Shorter paths are unchanged.
+    // Mono's file APIs in the editor are not long-path aware even when Windows is: files at MAX_PATH or longer (Unity itself imports them) cannot be
+    // opened by name. \\?\ lifts that; it needs the absolute, backslash-separated path of Path.GetFullPath, and \\?\UNC\ for UNC roots. Shorter paths
+    // are unchanged.
     internal static class LongPath
     {
         internal static string For(string path)
@@ -23,22 +22,19 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full.Substring(2) : @"\\?\" + full;
         }
 
-        // The file's size in bytes. One place for every size check, so none of them stats the bare path and fails
-        // on a file past MAX_PATH while the reads next to it succeed.
+        // Use for every size check: a stat of the bare path fails past MAX_PATH while the reads next to it succeed.
         internal static long Length(string path) => new FileInfo(For(path)).Length;
     }
 
-    // Names, markers and signatures shared by the generated build copies (audio, capped textures, crops, generated PNGs).
-    // Every string built here is part of a cache file's name, marker or SessionState key: changing one regenerates the cache.
+    // Shared by the generated build copies (audio, capped textures, crops, generated PNGs). Every string built here is part of a cache file's name,
+    // marker or SessionState key: changing one regenerates the cache.
     internal static class GeneratedFiles
     {
-        // The source name with anything but letters, digits, '-' and '_' replaced by '_', at most 36 characters.
         internal static string SafeName(string name) =>
             new string(name.Select(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' ? c : '_').Take(36).ToArray());
 
-        // folder/<safeName, shortened as needed>_<12 signature hex digits><tail>. Unity's own tools still fail on paths
-        // past MAX_PATH, so the longest file written (the copy's .meta) stays within 259 characters; a cache folder too
-        // deep to leave room returns null rather than throwing (a source left as it is beats stopping every later pass).
+        // folder/<safeName, shortened as needed>_<12 signature hex digits><tail>. Unity's own tools fail past MAX_PATH, so the copy's .meta, the
+        // longest file, stays within 259 characters. Null: folder too deep; a source left as it is beats stopping every later pass.
         internal static string OutputPath(string folder, string safeName, string signature, string tail)
         {
             tail = "_" + signature.Substring(0, 12) + tail;
@@ -47,27 +43,93 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return folder + "/" + safeName.Substring(0, Math.Min(safeName.Length, budget)) + tail;
         }
 
+        // A remade copy keeps the GUID of the one it replaces: an avatar the user baked by hand can use it.
+        internal static string KeepGuid(string meta, string path)
+        {
+            string old = OldGuid(path);
+            Unlock(path);
+            return old == null ? meta : System.Text.RegularExpressions.Regex.Replace(meta, "(?m)^guid: [0-9a-f]{32}", "guid: " + old);
+        }
+
+        // Leaves only the old copy's GUID at this path; the next import starts from the default settings.
+        internal static void MakeWay(string path)
+        {
+            Unlock(path);
+            if (OldGuid(path) is string old) File.WriteAllText(LongPath.For(path + ".meta"), "fileFormatVersion: 2\nguid: " + old + "\n");
+        }
+
+        // A file under version control is read-only, and Windows gives its copy the same.
+        internal static void CopyFile(string from, string path)
+        {
+            File.Copy(LongPath.For(from), LongPath.For(path), true);
+            Unlock(path);
+        }
+
+        private static void Unlock(string path)
+        {
+            foreach (string file in new[] { LongPath.For(path), LongPath.For(path + ".meta") })
+                if (File.Exists(file) && (File.GetAttributes(file) & FileAttributes.ReadOnly) != 0) File.SetAttributes(file, File.GetAttributes(file) & ~FileAttributes.ReadOnly);
+        }
+
+        private static string OldGuid(string path)
+        {
+            string meta = LongPath.For(path + ".meta");
+            var found = File.Exists(meta) ? System.Text.RegularExpressions.Regex.Match(File.ReadAllText(meta), "(?m)^guid: ([0-9a-f]{32})") : null;
+            return found != null && found.Success ? found.Groups[1].Value : null;
+        }
+
         // Whether path holds an importer of type T whose userData starts with marker (a copy Arclight wrote).
         internal static bool HasMarker<T>(string path, string marker) where T : AssetImporter =>
             !string.IsNullOrEmpty(path) && AssetImporter.GetAtPath(path) is T importer &&
             (importer.userData ?? "").StartsWith(marker, StringComparison.Ordinal);
 
-        // The source's bytes, its raw .meta and extra hashed together: the signature that names and marks a copy. Memoized in
-        // SessionState (it survives Play Mode's domain reloads) under keyPrefix + version + Unity's dependency hash (content and
-        // importer) + the .meta's hash + keySuffix, so a build re-reads a big source only when it changes. Null when the .meta
-        // cannot be read; IO failures are not memoized.
+        // Hash of the source's bytes, raw .meta and extra: names and marks a copy. Memoized in SessionState (survives Play Mode's domain reloads)
+        // under keyPrefix + version + Unity's dependency hash (content and importer) + the .meta's hash + keySuffix, so a big source is re-read only
+        // when it changes. Null when either file cannot be read; not memoized.
         internal static string SourceSignature(string keyPrefix, string path, string meta, string keySuffix = "", byte[] extra = null)
         {
-            string key;
-            try { key = keyPrefix + FingerprintService.Version + "." + AssetDatabase.GetAssetDependencyHash(path) + "." + FingerprintService.FileHash(meta) + keySuffix; }
+            try
+            {
+                string key = keyPrefix + FingerprintService.Version + "." + AssetDatabase.GetAssetDependencyHash(path) + "." + FingerprintService.FileHash(meta) + keySuffix;
+                string cached = SessionState.GetString(key, "");
+                if (cached.Length > 0) return cached;
+                var source = File.ReadAllBytes(LongPath.For(path));
+                var metaBytes = File.ReadAllBytes(LongPath.For(meta));
+                string hash = extra == null ? FingerprintService.Hash(source, metaBytes) : FingerprintService.Hash(source, metaBytes, extra);
+                SessionState.SetString(key, hash);
+                return hash;
+            }
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException) { return null; }
-            string cached = SessionState.GetString(key, "");
-            if (cached.Length > 0) return cached;
-            var source = File.ReadAllBytes(LongPath.For(path));
-            var metaBytes = File.ReadAllBytes(LongPath.For(meta));
-            string hash = extra == null ? FingerprintService.Hash(source, metaBytes) : FingerprintService.Hash(source, metaBytes, extra);
-            SessionState.SetString(key, hash);
-            return hash;
+        }
+    }
+
+    internal static class Lookups
+    {
+        internal static TValue At<TKey, TValue>(this Dictionary<TKey, TValue> lookup, TKey key) where TValue : new()
+        {
+            if (!lookup.TryGetValue(key, out var value)) lookup.Add(key, value = new TValue());
+            return value;
+        }
+    }
+
+    internal static class Duplicates
+    {
+        // Each item equal to an earlier one, with the first such. signature: everything that tells items apart; null: stays out. The hash only sorts;
+        // the data itself is compared.
+        internal static Dictionary<T, T> Of<T>(IEnumerable<T> items, Func<T, byte[]> signature)
+        {
+            var keepers = new Dictionary<string, List<(T Item, byte[] Data)>>(StringComparer.Ordinal);
+            var replace = new Dictionary<T, T>();
+            foreach (var item in items)
+            {
+                byte[] data = signature(item);
+                if (data == null) continue;
+                string hash = FingerprintService.Hash(data);
+                var bucket = keepers.At(hash);
+                int at = bucket.FindIndex(k => k.Data.SequenceEqual(data));
+                if (at < 0) bucket.Add((item, data)); else replace.Add(item, bucket[at].Item);
+            }
+            return replace;
         }
     }
 
@@ -78,7 +140,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         {
             using (var sha = SHA256.Create()) return Hex(sha.ComputeHash(bytes));
         }
-        // The hash of the parts' concatenation (equal to Hash of the joined array), without copying large files into one array.
+        // Equals Hash of the joined array, without copying large files into one array.
         public static string Hash(params byte[][] parts) => Hex(Sha256(parts));
         internal static byte[] Sha256(params byte[][] parts)
         {
@@ -90,10 +152,21 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
         private static string Hex(byte[] bytes) => BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+        // A build asks for the same hash several times (scan, recipe, cache check, apply): re-read only when size or write time changed. Main thread
+        // only.
+        private static readonly Dictionary<string, (long Length, long Written, string Hash)> fileHashes = new Dictionary<string, (long, long, string)>(StringComparer.Ordinal);
+
         public static string FileHash(string path)
         {
+            var info = new FileInfo(LongPath.For(path));
+            long length = info.Length, written = info.LastWriteTimeUtc.Ticks;
+            if (fileHashes.TryGetValue(path, out var known) && known.Length == length && known.Written == written) return known.Hash;
+            string hash;
             using (var stream = File.OpenRead(LongPath.For(path)))
-            using (var sha = SHA256.Create()) return Hex(sha.ComputeHash(stream));
+            using (var sha = SHA256.Create()) hash = Hex(sha.ComputeHash(stream));
+            if (fileHashes.Count > 4096) fileHashes.Clear(); // A long editor session.
+            fileHashes[path] = (length, written, hash);
+            return hash;
         }
         public static string Id(UnityEngine.Object asset)
         {
@@ -103,44 +176,44 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         }
         public static string ImporterHash(UnityEngine.Object asset) => FileHash(AssetDatabase.GetAssetPath(asset) + ".meta");
 
-        // The recipe identifies the generated PNG, so it covers only what determines its pixels and
-        // import: source bytes and importer (padding, normal fill, copied settings), and the sampled UV
-        // geometry of every use. Material values, object names and animation affect the output only
-        // through the sampling paths recorded here, so colour edits, renamed objects or other avatars with
-        // the same coverage reuse one output. Eligibility and animation safety are re-checked by every
-        // scan. Shader assets and adapter ids stay included so verified-model changes regenerate.
+        // Identifies the generated PNG, so only what determines its pixels and import: source bytes and importer (padding, normal fill, copied
+        // settings), and the sampled UV geometry of every use. Material values, object names and animation count only through the sampling paths, so
+        // colour edits, renames or other avatars with the same coverage reuse one output. Every scan re-checks eligibility and animation safety.
+        // Shader files, meshes and triangle order do not count: lilToon rewrites its own files at an upload, and variants of one avatar can share
+        // copies. A changed shader model that samples otherwise records other paths.
         public static string Recipe(TextureGroup group)
         {
             if (group.CachedRecipe != null) return group.CachedRecipe;
             return RecomputeRecipe(group);
         }
 
-        // Re-hash the source file and importer, bypassing this scan's memo: the recheck during generation must
-        // notice a source that changed on disk after the recipe was first captured, which the memo would hide.
+        // Not the memo: the recheck during generation must notice a source that changed on disk since. FileHash re-reads when size or write time
+        // changed.
         public static string RecipeRefreshed(TextureGroup group) => RecomputeRecipe(group);
 
         private static string RecomputeRecipe(TextureGroup group)
         {
             var path = AssetDatabase.GetAssetPath(group.Source);
             string sourceHash = FileHash(path);
-            var uses = new SortedSet<string>(group.Uses.Select(use => UseEntry(group.Source, use)), StringComparer.Ordinal);
+            var uses = SampledTriangles(group);
             using (var stream = new MemoryStream())
             using (var writer = new BinaryWriter(stream, Encoding.UTF8, true))
             {
                 writer.Write(Version); writer.Write(Id(group.Source)); writer.Write(sourceHash);
                 writer.Write(ImporterHash(group.Source));
                 writer.Write(group.RepairsPadding);
-                // The BC7 narrowing is opt-in: a verdict decided with it on must never be reused with it off.
+                // Opt-in: a verdict decided with it on must never be reused with it off.
                 writer.Write(ChannelFormats.NarrowBc7);
-                // ...and a texture the Exclude Textures From Narrowing list names keeps BC7, so its verdict differs from
-                // the same texture unlisted. Written only when the option is on, so default recipes are unchanged.
+                // A texture in the Exclude Textures From Narrowing list keeps BC7, so its verdict differs. Only with the option on: default recipes
+                // are unchanged.
                 if (ChannelFormats.NarrowBc7) writer.Write(ChannelFormats.NarrowExcluded(group.Source));
-                // Code constants a cached "retained" outcome depends on: changing either revisits those textures.
+                // Constants a cached "retained" outcome depends on: a change revisits those textures.
                 writer.Write(RetainedException.MinimumUnusedTexels);
                 writer.Write(AvatarTextureOptimizer.GetPaddingPixels(group.Source.width, group.Source.height));
-                // The compressed-size estimate that gates a replacement depends on the build target.
+                // The size estimate that gates a replacement depends on the build target.
                 writer.Write((int)EditorUserBuildSettings.activeBuildTarget);
-                // Platform switches can change the imported resolution without changing source metadata.
+                writer.Write(ImportOverride);
+                // A platform switch can change the imported resolution but not the source metadata.
                 writer.Write(group.Source.width); writer.Write(group.Source.height);
                 writer.Write((int)group.Source.wrapModeU); writer.Write((int)group.Source.wrapModeV);
                 writer.Write(uses.Count);
@@ -154,41 +227,48 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
 
-        // The source file hash the group's recipe describes.
+        // "Texture Compression" in Unity's Build Settings changes every import, so every measured size and "no saving". Empty without it.
+        internal static string ImportOverride => EditorUserBuildSettings.overrideTextureCompression == UnityEditor.Build.OverrideTextureCompression.NoOverride
+            ? "" : "|" + EditorUserBuildSettings.overrideTextureCompression;
+
         internal static string SourceHash(TextureGroup group)
         {
             Recipe(group);
             return group.CachedSourceHash;
         }
 
-        private static string UseEntry(UnityEngine.Texture source, TextureUsageRecord use)
+        // All the generator takes from the uses: the kind of sampling and each path's triangles. Coverage is their union.
+        private static SortedSet<string> SampledTriangles(TextureGroup group)
         {
-            using (var stream = new MemoryStream())
-            using (var writer = new BinaryWriter(stream, Encoding.UTF8, true))
-            {
-                writer.Write(use.Sampling.AdapterId ?? ""); writer.Write(use.Sampling.NotSampled);
-                writer.Write((int)use.Sampling.Semantics);
-                writer.Write((int)use.Sampling.Channels);
-                writer.Write(use.Material.shader.name);
-                writer.Write(AssetDatabase.GetAssetDependencyHash(AssetDatabase.GetAssetPath(use.Material.shader)).ToString());
-                var paths = use.Sampling.GetPaths().ToArray();
-                writer.Write(paths.Length);
-                foreach (var samplingPath in paths)
+            string Exact(params float[] values) => string.Join(",", values.Select(BitConverter.SingleToInt32Bits));
+            var sampled = new Dictionary<string, HashSet<(UnityEngine.Vector2, UnityEngine.Vector2, UnityEngine.Vector2)>>();
+            foreach (var use in group.ActiveUses)
+                foreach (var path in use.Sampling.GetPaths())
                 {
-                    writer.Write(samplingPath.UvChannel);
-                    writer.Write(samplingPath.Scale.x); writer.Write(samplingPath.Scale.y);
-                    writer.Write(samplingPath.Offset.x); writer.Write(samplingPath.Offset.y);
-                    writer.Write(samplingPath.FixedRepeat);
-                    writer.Write((int)samplingPath.WrapU(source)); writer.Write((int)samplingPath.WrapV(source));
-                    var transforms = samplingPath.AnimatedTransforms;
-                    writer.Write(transforms?.Count ?? 0);
-                    if (transforms != null)
-                        foreach (var t in transforms) { writer.Write(t.x); writer.Write(t.y); writer.Write(t.z); writer.Write(t.w); }
-                    writer.Write(use.ReadMesh(samplingPath.UvChannel).UvHash);
+                    string key = use.Sampling.Semantics + "|" + use.Sampling.Channels + "|" + path.UvChannel + "|" + Exact(path.Scale.x, path.Scale.y, path.Offset.x, path.Offset.y) + "|" + path.FixedRepeat + "|" +
+                        path.WrapU(group.Source) + "|" + path.WrapV(group.Source) + "|" + string.Join(";", (path.AnimatedTransforms ?? Enumerable.Empty<UnityEngine.Vector4>()).Select(t => Exact(t.x, t.y, t.z, t.w)));
+                    if (!sampled.TryGetValue(key, out var triangles)) sampled[key] = triangles = new HashSet<(UnityEngine.Vector2, UnityEngine.Vector2, UnityEngine.Vector2)>();
+                    var mesh = use.ReadMesh(path.UvChannel);
+                    for (int i = 0; i + 2 < mesh.Indices.Length; i += 3) triangles.Add((mesh.Uvs[mesh.Indices[i]], mesh.Uvs[mesh.Indices[i + 1]], mesh.Uvs[mesh.Indices[i + 2]]));
                 }
-                writer.Flush();
-                return Hash(stream.ToArray());
+            var entries = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var pair in sampled)
+            {
+                ulong first = 0, second = 0; // Sums: order does not count.
+                foreach (var (a, b, c) in pair.Value)
+                {
+                    ulong h = 14695981039346656037UL, k = 0x9E3779B97F4A7C15UL;
+                    foreach (float value in new[] { a.x, a.y, b.x, b.y, c.x, c.y })
+                    {
+                        uint bits = (uint)BitConverter.SingleToInt32Bits(value);
+                        h = (h ^ bits) * 0xFF51AFD7ED558CCDUL; h ^= h >> 32;
+                        k = (k + bits) * 0xC4CEB9FE1A85EC53UL; k ^= k >> 29;
+                    }
+                    first += h; second += k;
+                }
+                entries.Add(pair.Key + "|" + pair.Value.Count + "|" + first.ToString("x16") + second.ToString("x16"));
             }
+            return entries;
         }
 
         public static bool IsReady(GeneratedTextureMapping mapping, string recipe)

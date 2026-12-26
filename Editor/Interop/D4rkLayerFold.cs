@@ -8,27 +8,26 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // d4rk Avatar Optimizer adds the toggles it merges as one more layer at the top of the FX controller: a single Write
-    // Defaults state playing a Direct blend tree. It runs after Arclight's own layer fold, so that fold never sees it. When
-    // a lower layer already plays such a tree, d4rk's children join that tree and its layer goes (one layer fewer).
+    // d4rk Avatar Optimizer adds the toggles it merges as one more layer on top of FX: a single Write Defaults state playing a Direct blend tree. It
+    // runs after Arclight's layer fold. When a lower layer already plays such a tree, d4rk's children join it and its layer goes.
     // Exact under the fold's rules:
-    //  - both layers have weight 1, Override blending, no IK pass and no avatar mask (the lower one may have one when d4rk's
-    //    tree animates no Transform or humanoid value, the only curves a mask filters), no synced layer, and no VRC Animator Layer
-    //    Control names either of them (a control scales a layer's weight, which would now cover both trees);
-    //  - each plays one Write Defaults state with no transitions or behaviours: a Direct tree that does not normalize,
-    //    whose clips all hold one value (with moving clips, Unity plays a larger Direct tree at a different speed); constant
-    //    material swaps are allowed, as the trees never bind the same property;
-    //  - the two trees never animate the same property (Transform position, rotation and scale count as one value each),
-    //    and no layer between them animates one of d4rk's properties, so every property keeps its highest writer;
-    //  - d4rk's layer is the top layer, so removing it renumbers nothing; both trees are build copies (never source assets).
-    // A Direct tree that does not normalize adds its children's weighted values, so moving d4rk's children (each with its
-    // own weight parameter) into the lower tree adds the same values.
+    // - both layers: weight 1, Override blending, no IK pass, no avatar mask (the lower may have one when d4rk's tree animates no Transform or
+    //   humanoid value, the only curves a mask filters), no synced layer, not named by a VRC Animator Layer Control (its weight would then cover both
+    //   trees);
+    // - each plays one Write Defaults state without transitions or behaviours: a Direct tree that does not normalize, whose clips all hold one value
+    //   (with moving clips, Unity plays a larger Direct tree at a different speed); constant material swaps are allowed, as the trees never bind the
+    //   same property;
+    // - the trees never animate the same property (Transform position, rotation and scale count as one value each), and no layer between animates one
+    //   of d4rk's, so every property keeps its highest writer;
+    // - d4rk's layer is the top one, so removing it renumbers nothing; both trees are build copies (never source assets).
+    // A Direct tree that does not normalize adds its children's weighted values, so d4rk's children (each with its own weight parameter) add the same
+    // in the lower tree.
     internal static class D4rkLayerFold
     {
         internal const string LayerPrefix = "d4rkAvatarOptimizer";
 
-        // Returns the name of the layer d4rk's tree joined, or null. isOwned: whether an asset is a build copy.
-        // firstFree: the lowest layer the tree may join (AnimatorLayerMerger.MmdLayers with MMD Support on, else 1).
+        // Name of the layer d4rk's tree joined, or null. isOwned: is a build copy. firstFree: lowest layer it may join (AnimatorLayerMerger.MmdLayers
+        // with MMD Support on, else 1).
         internal static string Run(AnimatorController controller, IEnumerable<RuntimeAnimatorController> all, Func<Object, bool> isOwned, int firstFree = 1)
         {
             var layers = controller.layers;
@@ -40,7 +39,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             var source = Tree(layers[top], masked: false);
             if (source == null || !isOwned(controller)) return null;
             var properties = Bindings(source);
-            // An avatar mask filters only Transform and humanoid curves, so a masked layer can take d4rk's tree when it has none.
+            // A mask filters only Transform and humanoid curves, so a masked layer can take d4rk's tree when it has none.
             bool maskable = properties.All(p => p.type != typeof(Transform) && p.type != typeof(Animator));
             for (int i = top - 1; i >= firstFree; i--)
             {
@@ -53,20 +52,20 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     EditorUtility.SetDirty(controller);
                     return layers[i].name;
                 }
-                // A layer between them that animates one of d4rk's properties would end up above it.
+                // A layer between that animates one of d4rk's properties would end up above it.
                 var between = layers[i].stateMachine ? Clips(layers[i].stateMachine).SelectMany(Bindings) : Enumerable.Empty<EditorCurveBinding>();
                 if (between.Any(properties.Contains)) return null;
             }
             return null;
         }
 
-        // Layer indices any VRC Animator Layer Control names (from any playable, conservatively); null if one cannot be read.
+        // From any playable, conservatively; null if one cannot be read.
         private static HashSet<int> Controls(IEnumerable<RuntimeAnimatorController> all)
         {
             var named = new HashSet<int>();
             foreach (var controller in all.OfType<AnimatorController>())
                 foreach (var layer in controller.layers)
-                    // A synced layer keeps its own behaviours per state of the layer it copies.
+                    // A synced layer has its own behaviours per state of the layer it copies.
                     foreach (var behaviour in ControllerWalk.Machines(layer.stateMachine).SelectMany(m => m.behaviours.Concat(m.states.SelectMany(s => s.state.behaviours)))
                         .Concat(layer.syncedLayerIndex >= 0 && layer.syncedLayerIndex < controller.layers.Length
                             ? ControllerWalk.Machines(controller.layers[layer.syncedLayerIndex].stateMachine).SelectMany(m => m.states).SelectMany(s => layer.GetOverrideBehaviours(s.state) ?? new StateMachineBehaviour[0])
@@ -83,8 +82,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return named;
         }
 
-        // The layer's Direct tree when the layer qualifies (see above), else null.
-        // masked: whether the layer may have an avatar mask.
+        // Null when the layer does not qualify (see above). masked: the layer may have an avatar mask.
         private static BlendTree Tree(AnimatorControllerLayer layer, bool masked)
         {
             var machine = layer.stateMachine;
@@ -95,8 +93,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (!state || machine.defaultState != state || !state.writeDefaultValues || state.behaviours.Length != 0 || state.transitions.Length != 0 ||
                 state.timeParameterActive || state.mirror || state.mirrorParameterActive || state.speed != 1 || state.speedParameterActive) return null;
             if (!(state.motion is BlendTree tree) || tree.blendType != BlendTreeType.Direct || Normalizes(tree)) return null;
-            var clips = Clips(tree).ToList();
-            if (Trees(tree).Any(t => t.blendType == BlendTreeType.Direct && Normalizes(t)) || clips.Any(c => !Constant(c))) return null;
+            if (ControllerWalk.Trees(tree).Any(t => t.blendType == BlendTreeType.Direct && Normalizes(t)) || ControllerWalk.Clips(tree).Any(c => !Constant(c))) return null;
             return tree;
         }
 
@@ -105,17 +102,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             using (var serialized = new SerializedObject(tree)) return serialized.FindProperty("m_NormalizedBlendValues")?.boolValue ?? true;
         }
 
-        private static IEnumerable<BlendTree> Trees(BlendTree tree) =>
-            new[] { tree }.Concat(tree.children.Select(c => c.motion).OfType<BlendTree>().SelectMany(Trees));
-
-        private static IEnumerable<AnimationClip> Clips(Motion motion) =>
-            motion is AnimationClip clip ? new[] { clip } : motion is BlendTree tree ? tree.children.SelectMany(c => Clips(c.motion)) : Enumerable.Empty<AnimationClip>();
-
         private static IEnumerable<AnimationClip> Clips(AnimatorStateMachine machine) =>
-            ControllerWalk.Machines(machine).SelectMany(m => m.states).SelectMany(s => Clips(s.state.motion));
+            ControllerWalk.Machines(machine).SelectMany(m => m.states).SelectMany(s => ControllerWalk.Clips(s.state.motion));
 
-        // Every curve holds one value. Object curves (material swaps) are allowed: the trees never bind the same property, so
-        // the child that sets an object value is the same before and after.
+        // Object curves (material swaps) are allowed: the trees never bind the same property, so the child that sets an object value stays the same.
         private static bool Constant(AnimationClip clip)
         {
             if (!clip) return false;
@@ -131,7 +121,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return true;
         }
 
-        private static HashSet<EditorCurveBinding> Bindings(BlendTree tree) => new HashSet<EditorCurveBinding>(Clips(tree).SelectMany(Bindings));
+        private static HashSet<EditorCurveBinding> Bindings(BlendTree tree) => new HashSet<EditorCurveBinding>(ControllerWalk.Clips(tree).SelectMany(Bindings));
 
         private static IEnumerable<EditorCurveBinding> Bindings(AnimationClip clip) => clip
             ? AnimationUtility.GetCurveBindings(clip).Select(AnimatorLayerMerger.Whole).Concat(AnimationUtility.GetObjectReferenceCurveBindings(clip))

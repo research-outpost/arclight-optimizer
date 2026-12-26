@@ -2,10 +2,10 @@ using Unity.Mathematics;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Decodes one BC7 block to 16 RGBA texels, as the format's specification (and so every GPU) does.
+    // One BC7 block to 16 RGBA texels, per the format's specification (so as every GPU).
     internal static unsafe class Bc7Block
     {
-        // Which end colours each texel uses: one bit per texel with two pairs, two bits with three.
+        // End colours per texel: one bit with two pairs, two bits with three.
         private static readonly ushort[] Two =
         {
             0xcccc, 0x8888, 0xeeee, 0xecc8, 0xc880, 0xfeec, 0xfec8, 0xec80, 0xc800, 0xffec, 0xfe80, 0xe800, 0xffe8, 0xff00,
@@ -25,7 +25,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             0xaa141414, 0x96960000, 0xaaaa1414, 0xa05050a0, 0xa0a5a5a0, 0x96000000, 0x40804080, 0xa9a8a9a8, 0xaaaaaa44,
             0x2a4a5254
         };
-        // The texel of the second (and third) pair whose index is a bit shorter.
+        // Texel of the second (and third) pair whose index is a bit shorter.
         private static readonly byte[] TwoAnchor =
         {
             15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2, 15,

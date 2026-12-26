@@ -9,69 +9,16 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // A per-avatar request from an NDMF pass to a late SDK hook of the same build. A domain reload mid-build
-    // (a script recompiling, another tool importing) wipes statics, so membership is mirrored into SessionState
-    // keyed by the avatar's scene-rooted path: InstanceIDs die with the reload and recycle after it, but the
-    // path survives, so a re-found avatar still gets its request and no later avatar inherits a recycled one.
-    internal sealed class LateBuildRequests
-    {
-        private readonly HashSet<int> requested = new HashSet<int>(); // same session, same object: the fast path
-        private readonly string stateKey;
-        internal LateBuildRequests(string name) => stateKey = "Arclight.Optimizer.LateRequests." + name;
-
-        // An aborted build leaves its entry behind, so BeginBuild clears the SessionState list as well as the set.
-        internal void BeginBuild() { requested.Clear(); SessionState.EraseString(stateKey); }
-
-        internal void Add(GameObject avatar)
-        {
-            requested.Add(avatar.GetInstanceID());
-            string id = ScenePath(avatar);
-            if (id.Length == 0) return; // an unnamed root cannot name a mirror entry
-            string joined = SessionState.GetString(stateKey, "");
-            if (!joined.Split('\n').Contains(id, StringComparer.Ordinal))
-                SessionState.SetString(stateKey, joined.Length == 0 ? id : joined + "\n" + id);
-        }
-
-        // Take consumes both sides so neither one can serve the request a second time.
-        internal bool Take(GameObject avatar)
-        {
-            bool inSession = requested.Remove(avatar.GetInstanceID());
-            string id = ScenePath(avatar);
-            var ids = new List<string>(SessionState.GetString(stateKey, "").Split('\n'));
-            bool mirrored = id.Length > 0 && ids.Remove(id);
-            if (mirrored) SessionState.SetString(stateKey, string.Join("\n", ids));
-            return inSession || mirrored;
-        }
-
-        // Unique among the avatars of the open scene and unchanged by a domain reload.
-        internal static string ScenePath(GameObject avatar)
-        {
-            string path = avatar.name;
-            for (var t = avatar.transform.parent; t; t = t.parent) path = t.name + "/" + path;
-            return path;
-        }
-    }
-
-    // Avatars whose NDMF pass asked for the later merge. NDMF removes the component during the pass, so the
-    // request travels here (keyed by the build avatar object) to the SDK hook that runs after d4rk.
-    internal static class MergeRequests
-    {
-        private static readonly LateBuildRequests Requested = new LateBuildRequests("merge");
-        internal static void BeginBuild() => Requested.BeginBuild();
-        internal static void Add(GameObject avatar) => Requested.Add(avatar);
-        internal static bool Take(GameObject avatar) => Requested.Take(avatar);
-    }
-
-    // Points every controller reference to a clip at one clip with identical data, so the bundle carries one
-    // copy. Clip identity carries no behaviour in a state or blend tree: the Animator only reads clip data.
-    // Runs on committed controllers after the other optimizers (d4rkAvatarOptimizer rewrites clips and can
-    // make different clips identical). The caller must pass only controllers generated for this build, never
-    // source assets. VRChat proxy, legacy, humanoid/root-motion and additive-reference-pose clips are left
-    // alone. A controller with a synced layer merges too: the source layer's own states keep their motions, and each
-    // motion the synced layer's override table gives one of those states is deduplicated in the table itself (the entry
-    // stays on the same state, so only the clip object changes). BlendTree children are rewritten only inside build-owned trees:
-    // an otherwise unmodified controller can still reference the creator's original .blendtree assets, and those are
-    // never written to. Clips also held outside the controllers keep their own reference: that only forgoes a saving.
+    // Points every controller reference to a clip at one clip with identical data, so the bundle carries one copy. Exact: the Animator only reads
+    // clip data, clip identity has no behaviour in a state or blend tree.
+    // - Runs on committed controllers after the other optimizers: d4rkAvatarOptimizer rewrites clips and can make different ones identical.
+    // - Pass only controllers generated for this build, never source assets.
+    // - Left alone: VRChat proxy, legacy, humanoid/root-motion, additive-reference-pose clips.
+    // - Synced layers: the source layer's states keep their motions; the synced layer's override table is deduplicated in the table itself (entry
+    //   stays on the same state).
+    // - BlendTree children are rewritten only in build-owned trees: an otherwise unmodified controller can still reference the creator's original
+    //   .blendtree assets.
+    // - Clips also held outside the controllers keep that reference: only forgoes a saving.
     internal static class AnimationClipDeduplicator
     {
         private static readonly FieldInfo[] SettingsFields =
@@ -84,63 +31,22 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         internal static int MergeCommitted(IEnumerable<AnimatorController> controllers, Func<Motion, bool> isSpecialMotion,
             Func<UnityEngine.Object, bool> isBuildOwned)
         {
-            var usable = controllers.Where(c => c).Distinct().ToArray();
-            var states = new List<AnimatorState>();
-            var trees = new List<BlendTree>();
-            var syncedSourceStates = new HashSet<AnimatorState>();
-            // Override-table entries of synced layers: (controller, synced layer index, source state) with a motion set.
-            var overrides = new List<(AnimatorController Controller, int Layer, AnimatorState State)>();
-            var overrideMotions = new List<Motion>();
-            foreach (var controller in usable)
-            {
-                var layers = controller.layers;
-                for (int index = 0; index < layers.Length; index++)
-                {
-                    var layer = layers[index];
-                    Collect(layer.stateMachine, states, trees, new HashSet<UnityEngine.Object>());
-                    // The source layer of a synced pair keeps its own state motions; the synced layer's per-state
-                    // overrides are collected here and rewritten in its table below.
-                    if (layer.syncedLayerIndex >= 0 && layer.syncedLayerIndex < layers.Length)
-                    {
-                        var sourceStates = new List<AnimatorState>();
-                        Collect(layers[layer.syncedLayerIndex].stateMachine, sourceStates, new List<BlendTree>(), new HashSet<UnityEngine.Object>());
-                        syncedSourceStates.UnionWith(sourceStates);
-                        foreach (var state in sourceStates)
-                        {
-                            var overridden = layer.GetOverrideMotion(state);
-                            if (!overridden) continue;
-                            overrides.Add((controller, index, state));
-                            overrideMotions.Add(overridden);
-                            // Trees reached only through the table: their children merge like any other tree's (build-owned only).
-                            CollectTrees(overridden, trees, new HashSet<UnityEngine.Object>());
-                        }
-                    }
-                }
-            }
-            trees = trees.Distinct().ToList();
-            var clips = states.Select(state => state.motion).Concat(overrideMotions).Concat(trees.SelectMany(tree => tree.children.Select(c => c.motion)))
-                .OfType<AnimationClip>().Distinct().ToArray();
+            var played = controllers.Where(c => c).Distinct().SelectMany(c => ControllerWalk.Motions(c).Select(m => (Controller: c, m.Layer, m.State, m.Motion, m.Override))).ToList();
+            var states = played.Where(p => !p.Override).ToList();
+            // Synced layers' table entries. Their states belong to the source layer and keep their own motions.
+            var overrides = played.Where(p => p.Override).ToList();
+            var syncedSourceStates = new HashSet<AnimatorState>(overrides.Select(o => o.State));
+            var trees = played.SelectMany(p => ControllerWalk.Trees(p.Motion)).Distinct().ToList();
+            var clips = states.Concat(overrides).Select(p => p.Motion).Concat(trees.SelectMany(tree => tree.children.Select(c => c.motion))).OfType<AnimationClip>().Distinct().ToArray();
 
-            // Clips map to the first clip with an equal full signature. The hash only buckets.
-            var keepers = new Dictionary<string, List<(AnimationClip Clip, byte[] Data)>>(StringComparer.Ordinal);
-            var replace = new Dictionary<AnimationClip, AnimationClip>();
-            foreach (var clip in clips)
-            {
-                byte[] data = Signature(clip, isSpecialMotion);
-                if (data == null) continue;
-                string hash = FingerprintService.Hash(data);
-                if (!keepers.TryGetValue(hash, out var bucket)) keepers.Add(hash, bucket = new List<(AnimationClip, byte[])>());
-                var keeper = bucket.FirstOrDefault(k => k.Data.SequenceEqual(data)).Clip;
-                if (keeper == null) bucket.Add((clip, data));
-                else replace.Add(clip, keeper);
-            }
+            var replace = Duplicates.Of(clips, clip => Signature(clip, isSpecialMotion));
             if (replace.Count == 0) return 0;
 
             Motion Map(Motion motion) => motion is AnimationClip clip && replace.TryGetValue(clip, out var keeper) ? keeper : motion;
-            // Count distinct clips merged, not rewrites: one shared duplicate rewired at five states saves one clip,
-            // and a synced-source state (or unowned blend tree) suppresses its write, which must not count at all.
+            // Distinct clips, not rewrites: one duplicate rewired at five states saves one clip, and a write suppressed by a synced-source state or
+            // unowned blend tree must not count.
             var mergedClips = new HashSet<AnimationClip>();
-            foreach (var state in states)
+            foreach (var state in states.Select(p => p.State))
             {
                 if (syncedSourceStates.Contains(state)) continue;
                 var mapped = Map(state.motion);
@@ -148,8 +54,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 if (state.motion is AnimationClip source) mergedClips.Add(source);
                 state.motion = mapped;
             }
-            // Override entries: the same state keeps its entry, now naming the kept clip. Only build-owned controllers are
-            // written (the caller's contract; checked again here, since assigning layers rewrites the controller).
+            // The same state keeps its entry, naming the kept clip. Build ownership is the caller's contract, checked again because assigning layers
+            // rewrites the controller.
             foreach (var group in overrides.GroupBy(o => o.Controller))
             {
                 if (!isBuildOwned(group.Key)) continue;
@@ -168,7 +74,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
             foreach (var tree in trees)
             {
-                if (!isBuildOwned(tree)) continue; // NDMF keeps unmodified motions by reference: an original .blendtree asset is never written to.
+                if (!isBuildOwned(tree)) continue; // NDMF keeps unmodified motions by reference: never write to an original .blendtree asset.
                 var children = tree.children;
                 bool changed = false;
                 for (int i = 0; i < children.Length; i++)
@@ -184,52 +90,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return mergedClips.Count;
         }
 
-        // Every clip a controller can play, including per-state overrides of synced layers and nested blend trees.
         internal static IEnumerable<AnimationClip> AllClips(AnimatorController controller)
         {
-            var states = new List<AnimatorState>();
-            var trees = new List<BlendTree>();
-            var seen = new HashSet<UnityEngine.Object>();
-            var layers = controller.layers;
-            foreach (var layer in layers) Collect(layer.stateMachine, states, trees, seen);
-            var motions = states.Select(state => state.motion).Concat(trees.SelectMany(tree => tree.children.Select(c => c.motion))).ToList();
-            foreach (var layer in layers.Where(l => l.syncedLayerIndex >= 0 && l.syncedLayerIndex < layers.Length))
-            {
-                var overrideStates = new List<AnimatorState>();
-                Collect(layers[layer.syncedLayerIndex].stateMachine, overrideStates, new List<BlendTree>(), new HashSet<UnityEngine.Object>());
-                foreach (var state in overrideStates)
-                {
-                    var overridden = layer.GetOverrideMotion(state);
-                    var overrideTrees = new List<BlendTree>();
-                    CollectTrees(overridden, overrideTrees, new HashSet<UnityEngine.Object>());
-                    motions.Add(overridden);
-                    motions.AddRange(overrideTrees.SelectMany(tree => tree.children.Select(c => c.motion)));
-                }
-            }
-            return motions.OfType<AnimationClip>().Distinct();
+            var played = ControllerWalk.Motions(controller).ToLookup(m => m.Override, m => m.Motion);
+            IEnumerable<Motion> InTrees(Motion motion) => ControllerWalk.Trees(motion).SelectMany(tree => tree.children.Select(c => c.motion));
+            return played[false].Concat(played[false].SelectMany(InTrees)).Concat(played[true].SelectMany(m => InTrees(m).Prepend(m))).OfType<AnimationClip>().Distinct();
         }
 
-        internal static void Collect(AnimatorStateMachine machine, List<AnimatorState> states, List<BlendTree> trees,
-            HashSet<UnityEngine.Object> seen)
-        {
-            if (!machine || !seen.Add(machine)) return;
-            foreach (var child in machine.states)
-            {
-                if (!child.state || !seen.Add(child.state)) continue;
-                states.Add(child.state);
-                CollectTrees(child.state.motion, trees, seen);
-            }
-            foreach (var child in machine.stateMachines) Collect(child.stateMachine, states, trees, seen);
-        }
-
-        internal static void CollectTrees(Motion motion, List<BlendTree> trees, HashSet<UnityEngine.Object> seen)
-        {
-            if (!(motion is BlendTree tree) || !seen.Add(tree)) return;
-            trees.Add(tree);
-            foreach (var child in tree.children) CollectTrees(child.motion, trees, seen);
-        }
-
-        // Every value the clip carries except its name. Null when the clip is not eligible.
+        // Every value the clip carries except its name; null when not eligible.
         internal static byte[] Signature(AnimationClip clip, Func<Motion, bool> isSpecialMotion)
         {
             if (!clip || clip.legacy || clip.isHumanMotion || clip.hasMotionCurves || clip.hasRootCurves ||
@@ -327,10 +195,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         }
     }
 
-    // Walks of an AnimatorController's state machines, shared by the analyzer and the d4rk layer fold.
     internal static class ControllerWalk
     {
-        // The machine and every sub-state machine below it, depth first (the machine first).
         internal static IEnumerable<AnimatorStateMachine> Machines(AnimatorStateMachine machine)
         {
             if (!machine) yield break;
@@ -339,8 +205,38 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 foreach (var sub in Machines(child.stateMachine)) yield return sub;
         }
 
-        // Every non-null state in the machine and its sub-state machines, with the machine that holds it.
         internal static IEnumerable<(AnimatorStateMachine, AnimatorState)> States(AnimatorStateMachine machine) =>
             Machines(machine).SelectMany(sm => sm.states.Where(s => s.state).Select(s => (sm, s.state)));
+
+        // What each layer's states play, layer by layer. A synced layer plays its source's states with the motion its own table gives each (Override;
+        // null where the table has none).
+        internal static IEnumerable<(int Layer, AnimatorState State, Motion Motion, bool Override)> Motions(AnimatorController controller)
+        {
+            var layers = controller.layers;
+            for (int i = 0; i < layers.Length; i++)
+            {
+                foreach (var (_, state) in States(layers[i].stateMachine)) yield return (i, state, state.motion, false);
+                if (layers[i].syncedLayerIndex >= 0 && layers[i].syncedLayerIndex < layers.Length)
+                    foreach (var (_, state) in States(layers[layers[i].syncedLayerIndex].stateMachine)) yield return (i, state, layers[i].GetOverrideMotion(state), true);
+            }
+        }
+
+        // The motion, when it is a tree, and every tree below it, each once.
+        internal static List<BlendTree> Trees(Motion motion)
+        {
+            var trees = new List<BlendTree>();
+            var seen = new HashSet<Motion>();
+            void Add(Motion m)
+            {
+                if (!(m is BlendTree tree) || !seen.Add(tree)) return;
+                trees.Add(tree);
+                foreach (var child in tree.children) Add(child.motion);
+            }
+            Add(motion);
+            return trees;
+        }
+
+        internal static IEnumerable<AnimationClip> Clips(Motion motion) =>
+            motion is AnimationClip clip ? new[] { clip } : Trees(motion).SelectMany(tree => tree.children.Select(c => c.motion)).OfType<AnimationClip>();
     }
 }

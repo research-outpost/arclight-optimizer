@@ -2,61 +2,47 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using nadena.dev.ndmf;
 using Unity.Collections;
 using UnityEditor;
 using UnityEditorInternal;
 using UnityEngine;
+using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Opt-in (Compact Textures, PC only): makes a texture's compressed data repeat itself, which the bundle's own compression
-    // then stores almost for free. Format, size, mips and texture memory stay the same; only the download shrinks. The blocks
-    // are edited directly, so nothing is encoded a second time:
-    //  - a block becomes an earlier one, or takes part of an earlier one, where that is about as near the source image as the
-    //    importer's own block was (see BlockReuse for how near). Fully opaque and fully clear alpha stay exact.
-    //  - a block no lookup can reach becomes the most common such block. Reach is measured at every mip level: the sampled
-    //    texels plus Band texels of that level, enough for 16x anisotropic filtering and MSAA at an island's edge.
-    // Runs after the size cap, on the textures that ship. Left alone: whatever the size cap could not replace everywhere,
-    // menu icons, normal maps, imported sizes that are not powers of two, and formats other than BC7, DXT5, DXT1 and BC4. A texture
-    // whose sampling is unknown (a matcap) only gets the first step.
+    // PC only: makes a texture's compressed data repeat itself, which the bundle's compression stores almost for free. Format, size, mips and texture
+    // memory stay; only the download shrinks. Blocks are edited directly, nothing is encoded a second time:
+    // - in every upload, a block no lookup can reach becomes the most common such block. Reach, per mip level: the sampled texels plus Band texels,
+    //   which covers 16x anisotropic filtering. With MSAA a pixel at an island's edge is sampled at its centre, which can lie outside the triangle,
+    //   so a few still read a replaced block. Drawn with their own shaders, from all around and up to 89.7 degrees off a surface, three avatars had
+    //   at most 5.9 differing pixels in a million at 4x MSAA, 0.09 of them by more than 8 of 255, and at most 0.03 without MSAA. Limits: 6 and 0.1.
+    // - opt-in (Compact Textures), a block becomes an earlier one, or takes part of one, where that is about as near the source image as the
+    //   importer's block (see BlockReuse for how near). A block opaque or clear throughout stays so. With a bound (Gentle) no texel's channel moves
+    //   by more than that from the importer's block, and the source is not read. Not for normal maps.
+    // Runs after the size cap, on the textures that ship. Left alone: what the size cap could not replace everywhere, menu icons, imported sizes that
+    // are not powers of two, formats other than BC7, DXT5, DXT1, BC4 and BC5. Unknown sampling (a matcap): only the second step.
     internal static class TextureCompactor
     {
-        internal sealed class Result { public int Textures, Materials, Unmeasured; public long Bytes; }
+        // Not in Play Mode: only the download shrinks. With Compact Textures on, that pass clears as well.
+        internal static Pass Clearing(BuildContext ctx, Action<Object, Object> register) => TexturePass.Copies(ctx, register, "UnreadBlocks", "Clearing unread texture areas",
+            "every texture stays whole", .95f, null, null, s => s.Textures && !s.CompactTextures && GeneratedTargetValidator.IsStandalone && !EditorApplication.isPlayingOrWillChangePlaymode, Copy, done =>
+                "Cleared what no triangle shows in " + OptimizationLog.Plural(done.Textures, "texture") + " (" + OptimizationLog.Plural(done.Materials, "material") + " repointed).", normalMaps: true);
+
+        internal static Pass Step(BuildContext ctx, Action<Object, Object> register) => TexturePass.Copies(ctx, register, nameof(TextureCompactor), "Compacting textures",
+            "no texture was compacted", .95f, "Compact Textures", "Compacted textures", s => s.CompactTextures, Copy, done =>
+                "Compacted " + OptimizationLog.Plural(done.Textures, "texture") + " (" + OptimizationLog.Plural(done.Materials, "material") + " repointed).", normalMaps: true);
 
         internal static string Folder => AutomaticTextureOptimizer.CacheFolder + "/Compact";
         internal const string Marker = "ArclightCompact:";
         internal static bool IsGenerated(string path) => GeneratedFiles.HasMarker<AssetImporter>(path, Marker);
 
-        private const string Version = "compact-v2";
+        // Up to 1.9.1 a clear or opaque block of DXT5's alpha or of BC4 could end up a level off at the standard strength: only those
+        // copies are made again.
+        private static string Version(TextureFormat format, int bound) => bound == 0 && (format == TextureFormat.DXT5 || format == TextureFormat.BC4) ? "compact-v3" : "compact-v2";
+        private const string ClearVersion = "clear-v1";
         private const int Band = 16, MinimumSize = 128;
-
-        internal static Result Run(GameObject root, ScanResult scan, AvatarAnalysis analysis, Action<Object, Object> register, OptimizationProgress progress = null)
-        {
-            var result = new Result();
-            if (!GeneratedTargetValidator.IsStandalone || !analysis.Complete) return result;
-            var icons = MenuIconMerger.Textures(root);
-            if (icons == null) return result; // The menu cannot be read, so an icon could be among the textures.
-            var groups = scan.Groups.Where(g => g.Source).ToDictionary(g => g.Source);
-            var coverage = new UvCoverageCache();
-            var copies = new Dictionary<Texture2D, Texture2D>();
-            var textures = TextureSizeCapPass.Replaceable(root, analysis, out var audited);
-            foreach (var texture in textures)
-            {
-                progress?.CheckCancelled();
-                if (icons.Contains(texture) || !Eligible(texture)) continue;
-                // A texture that also stands for merged duplicates has uses its group may not list by this name; reach is unknown.
-                groups.TryGetValue(texture, out var group);
-                var copy = Make(texture, group != null && !scan.Duplicates.ContainsValue(texture) ? group : null, coverage, out long before, out long after);
-                if (!copy) continue;
-                copies[texture] = copy;
-                register(texture, copy);
-                result.Textures++;
-                if (before > 0 && after > 0) result.Bytes += before - after; else result.Unmeasured++;
-            }
-            if (copies.Count > 0) result.Materials = TextureSizeCapPass.Repoint(root, audited, copies, register);
-            return result;
-        }
 
         internal static bool Eligible(Texture2D texture) =>
             (texture.format == TextureFormat.BC7 || texture.format == TextureFormat.DXT5 || texture.format == TextureFormat.DXT1 || texture.format == TextureFormat.BC4) &&
@@ -65,45 +51,50 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 ? importer.textureType == TextureImporterType.Default && Mathf.IsPowerOfTwo(texture.width) && Mathf.IsPowerOfTwo(texture.height)
                 : MadeFromEligible(AssetDatabase.GetAssetPath(texture)));
 
-        // A shrunk copy, or a repacked one of a texture that was not a normal map. A repacked side can be any eighth of a power of two.
-        private static bool MadeFromEligible(string path) => TextureShrinker.IsGenerated(path) || GeneratedFiles.HasMarker<AssetImporter>(path, TextureRepacker.ColourMarker);
+        // Eligible ones and normal maps: a block nothing reads can hold anything. Not other passes' copies: their unread parts are small.
+        private static bool Clearable(Texture2D texture) => Eligible(texture) ||
+            (texture.format == TextureFormat.BC5 || texture.format == TextureFormat.DXT5 || texture.format == TextureFormat.BC7) &&
+            Math.Min(texture.width, texture.height) >= MinimumSize && AssetDatabase.IsMainAsset(texture) &&
+            AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(texture)) is TextureImporter importer &&
+            importer.textureType == TextureImporterType.NormalMap && Mathf.IsPowerOfTwo(texture.width) && Mathf.IsPowerOfTwo(texture.height);
 
-        // The compacted copy, or null when the texture cannot be read or the copy does not measure smaller. The copy is named by
-        // the hash of everything it is made from, so a later build with the same texture and UVs only looks it up.
-        private static Texture2D Make(Texture2D source, TextureGroup group, UvCoverageCache coverage, out long before, out long after)
+        // Read by a shader as a normal map, whatever its import settings say.
+        internal static bool IsNormalMap(IEnumerable<TextureUsageRecord> uses) => uses.Any(u => u.Sampling.Semantics == TextureSemantics.Normal ||
+            u.Material.shader.FindPropertyIndex(u.Property) is int index && index >= 0 && (u.Material.shader.GetPropertyFlags(index) & ShaderPropertyFlags.Normal) != 0);
+
+        // The scan knows every texel the lookups reach. A setting that only forbids making the texture again does not matter here.
+        internal static bool ReachKnown(TextureGroup group) =>
+            group != null && (group.Warning == null || group.Warning == TextureSafety.PreservesCoverage) && group.ActiveUses.Any();
+
+        // A shrunk copy, or a repacked or cut-out one of a texture that was not a normal map. A repacked side can be any eighth of a power of two.
+        private static bool MadeFromEligible(string path) => TextureShrinker.IsGenerated(path) || GeneratedFiles.HasMarker<AssetImporter>(path, TextureCropper.ColourBlockMarker) || GeneratedFiles.HasMarker<AssetImporter>(path, TextureRepacker.ColourMarker);
+
+        // Null: unreadable, nothing to change, or not measured smaller. Clearing alone is not measured: it only makes blocks equal, so a copy can be
+        // larger only by what its file adds, some bytes.
+        private static Texture2D Copy(TexturePass.Candidate from)
         {
-            before = after = 0;
-            var raw = source.GetRawTextureData();
-            if (raw.Length == 0) return null;
-            string reach = null;
-            // An unknown lookup, or UVs past the analysis budget: every block counts as reachable.
-            try { if (group != null && group.Warning == null && group.ActiveUses.Any()) reach = UvCoverageCache.CreateKey(group, source.width, source.height, 0, false, null); }
-            catch (InvalidOperationException) { }
-            string hash = FingerprintService.Hash(raw, System.Text.Encoding.UTF8.GetBytes(string.Join("|", Version, SourceTexels.Key(source), reach ?? "all", source.width, source.height,
-                source.graphicsFormat, source.mipmapCount, source.wrapModeU, source.wrapModeV, source.filterMode, source.anisoLevel, source.mipMapBias, source.streamingMipmaps, source.streamingMipmapsPriority)));
-            string kept = Version + ":" + hash;
-            if (NotUniform.Known(kept)) return null; // Did not measure smaller before (the same memo as other refused textures).
-            string output = GeneratedFiles.OutputPath(Folder, GeneratedFiles.SafeName(source.name), hash, "_compact.asset");
-            if (output == null) return null;
-            AutomaticTextureOptimizer.EnsureFolder(Folder);
-            var copy = AssetDatabase.LoadAssetAtPath<Texture2D>(output);
-            if (!copy || AssetImporter.GetAtPath(output).userData != Marker + hash)
+            var source = from.Texture;
+            bool compact = from.Edit.Settings.CompactTextures, reuse = compact && Eligible(source) && !IsNormalMap(from.Uses);
+            if (!reuse && !(Clearable(source) && ReachKnown(from.Group))) return from.Keep(TexturePass.Unsuited);
+            int bound = from.Edit.Settings.CompactWithin;
+            string version = reuse ? Version(source.format, bound) : ClearVersion;
+            bool added = false;
+            var copy = TexturePass.Make(from, Folder, Marker, "_compact.asset", version, reach => string.Join("|", !reuse ? "" : bound > 0 ? "keeps ends, at most " + bound : SourceTexels.Key(source), reach, source.width, source.height), (raw, sampled, refused, path, mark) =>
             {
-                if (File.Exists(LongPath.For(output)) && !AssetDatabase.DeleteAsset(output)) return null;
-                bool[] sampled = null;
-                if (reach != null)
-                    try { UvCoverageRasterizer.Build(group, source.width, source.height, out sampled, coverage, null, pad: false); }
-                    catch (InvalidOperationException) { sampled = null; }
-                copy = Write(source, raw, sampled, sampled == null ? null : Wraps(group), output, Marker + hash);
-                if (!copy) return null;
-            }
-            string path = AssetDatabase.GetAssetPath(source);
-            if (!BundleSizeEstimator.TryMeasure(path, out before) || !BundleSizeEstimator.TryMeasure(output, out after)) before = after = 0;
-            else if (after >= before)
+                if (!reuse && sampled == null) return null;
+                var data = Compact(raw, source.format, source.width, source.height, source.mipmapCount, bound > 0 || !reuse ? null : SourceTexels.Of(source), sampled,
+                    sampled == null ? null : Wraps(from.Group), bound, reuse);
+                if (!reuse && data.SequenceEqual(raw)) { NotUniform.Add(refused); return null; } // Every such block is the same already.
+                added = !File.Exists(LongPath.For(path));
+                return Save(source, source.width, source.height, source.mipmapCount, data, path, mark);
+            }, NotUniform.NotSmaller);
+            if (!copy) return from.Keep(TextureSizeCapPass.NotSmaller);
+            string output = AssetDatabase.GetAssetPath(copy);
+            if (compact && BundleSizeEstimator.TryMeasure(AssetDatabase.GetAssetPath(source), out long before) && BundleSizeEstimator.TryMeasure(output, out long after) && !BundleSizeEstimator.IsSmaller(source, copy, ref before, ref after))
             {
-                AssetDatabase.DeleteAsset(output);
-                NotUniform.Add(kept);
-                return null;
+                NotUniform.Add(version + ":" + AssetImporter.GetAtPath(output).userData.Split(':')[1] + NotUniform.NotSmaller);
+                if (added) AssetDatabase.DeleteAsset(output); // Not one an earlier build kept: a baked avatar can use it.
+                return from.Keep(TextureSizeCapPass.NotSmaller);
             }
             CacheUsage.MarkUsed(output);
             return copy;
@@ -112,17 +103,24 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         private static List<(TextureWrapMode U, TextureWrapMode V)> Wraps(TextureGroup group) =>
             group.ActiveUses.SelectMany(use => use.Sampling.GetPaths()).Select(path => (path.WrapU(group.Source), path.WrapV(group.Source))).Distinct().ToList();
 
-        // Every setting the importer gave the source that is not part of the pixel data.
+        // Importer settings that are not part of the pixel data.
         private static readonly string[] Settings = { "m_StreamingMipmaps", "m_StreamingMipmapsPriority", "m_IgnoreMipmapLimit", "m_MipmapLimitGroupName",
             "m_IsAlphaChannelOptional", "m_AlphaIsTransparency", "m_LightmapFormat", "m_TextureSettings" };
 
-        private static Texture2D Write(Texture2D source, byte[] raw, bool[] sampled, List<(TextureWrapMode U, TextureWrapMode V)> wraps, string output, string userData)
+        // Settings Save takes over that the copy's name would otherwise miss: mipmap limit and group, HDR packing, colour space of a format that does
+        // not tell it (BC4). Empty for the usual values, so existing names stay. Not Alpha Is Transparency: past the import only the editor knows it.
+        internal static string Unusual(Texture2D source)
         {
-            var data = Compact(raw, source.format, source.width, source.height, source.mipmapCount, SourceTexels.Of(source), sampled, wraps);
-            return Save(source, source.width, source.height, source.mipmapCount, data, output, userData);
+            using (var serialized = new SerializedObject(source))
+            {
+                string group = serialized.FindProperty("m_MipmapLimitGroupName")?.stringValue;
+                int packing = serialized.FindProperty("m_LightmapFormat")?.intValue ?? 0;
+                return (source.ignoreMipmapLimit ? "|nolimit" : "") + (string.IsNullOrEmpty(group) ? "" : "|group " + group) + (packing == 0 ? "" : "|packing " + packing) +
+                    (source.isDataSRGB && !UnityEngine.Experimental.Rendering.GraphicsFormatUtility.IsSRGBFormat(source.graphicsFormat) ? "|srgb" : "");
+            }
         }
 
-        // Every mip level's texels, or null when the data does not fill the texture's own layout.
+        // Every mip level's texels; null when the data does not fill the texture's own layout.
         internal static Color32[][] Decode(Texture2D source, byte[] raw)
         {
             var work = new Texture2D(source.width, source.height, source.format, source.mipmapCount, !source.isDataSRGB);
@@ -135,11 +133,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             finally { Object.DestroyImmediate(work); }
         }
 
-        // Writes compressed data of the given size as a texture asset with the source's format and settings, and returns it once it
-        // reloads with the same bytes and settings (null otherwise).
-        internal static Texture2D Save(Texture2D source, int width, int height, int mips, byte[] data, string output, string userData)
+        // Compressed data as a texture asset with the source's format and settings; null unless it reloads with the same bytes and settings.
+        internal static Texture2D Save(Texture2D source, int width, int height, int mips, byte[] data, string output, string userData, string name = null)
         {
-            var work = new Texture2D(width, height, source.format, mips, !source.isDataSRGB) { name = source.name };
+            var work = new Texture2D(width, height, source.format, mips, !source.isDataSRGB) { name = name ?? source.name };
             try
             {
                 if (work.GetRawTextureData<byte>().Length != data.Length) return null;
@@ -152,9 +149,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     to.FindProperty("m_IsReadable").boolValue = false;
                     to.ApplyModifiedPropertiesWithoutUndo();
                 }
-                // Binary: as text the data would take twice the space.
+                // Binary: text would take twice the space.
                 InternalEditorUtility.SaveToSerializedFileAndForget(new Object[] { work }, output, false);
-                AssetDatabase.ImportAsset(output, ImportAssetOptions.ForceSynchronousImport);
+                AssetDatabase.ImportAsset(output, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
                 var made = AssetDatabase.LoadAssetAtPath<Texture2D>(output);
                 var importer = AssetImporter.GetAtPath(output);
                 if (!made || importer == null || made.graphicsFormat != source.graphicsFormat || made.mipmapCount != mips || made.isReadable ||
@@ -164,15 +161,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     AssetDatabase.DeleteAsset(output);
                     return null;
                 }
-                importer.userData = userData;
+                if (userData.Length == 0) return made;
+                importer.userData = userData + ":" + FingerprintService.FileHash(output);
                 importer.SaveAndReimport();
                 return AssetDatabase.LoadAssetAtPath<Texture2D>(output);
             }
             finally { if (work) Object.DestroyImmediate(work); }
         }
 
-        // texels: the source's texels of each level (null for none). sampled: the texels of level 0 any lookup lands on, or null for all.
-        internal static byte[] Compact(byte[] raw, TextureFormat format, int width, int height, int mips, byte[][] texels, bool[] sampled, List<(TextureWrapMode U, TextureWrapMode V)> wraps)
+        // texels: the source's per level (null for none). sampled: level 0 texels any lookup lands on, null for all. reuse: false only clears what is
+        // not reached.
+        internal static byte[] Compact(byte[] raw, TextureFormat format, int width, int height, int mips, byte[][] texels, bool[] sampled, List<(TextureWrapMode U, TextureWrapMode V)> wraps, int bound = 0, bool reuse = true)
         {
             int blockSize = format == TextureFormat.DXT1 || format == TextureFormat.BC4 ? 8 : 16, start = 0;
             using (var output = new NativeArray<byte>(raw, Allocator.TempJob))
@@ -186,7 +185,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         var blocks = output.GetSubArray(start, size);
                         var keep = sampled == null ? null : Reached(sampled, w, h, wraps);
                         if (keep != null) Clear(blocks, blockSize, keep);
-                        BlockReuse.Run(blocks, format, w / 4, h / 4, texels?[level], keep);
+                        if (reuse) BlockReuse.Run(blocks, format, w / 4, h / 4, texels?[level], keep, bound);
                     }
                     start += size;
                 }
@@ -216,7 +215,6 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return keep;
         }
 
-        // Every block no lookup reaches becomes the most common of them.
         private static void Clear(NativeArray<byte> blocks, int size, bool[] keep)
         {
             var codes = blocks.Reinterpret<ulong>(1);

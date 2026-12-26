@@ -9,42 +9,42 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
 {
-    // One-click fixes for findings whose fix is unambiguous. They run only when the user presses the button, and every one can be
-    // undone with Edit > Undo. Each returns a sentence saying what it did.
+    // One-click fixes for findings with an unambiguous fix. Run only on a button press; all but the import setting (Streaming) undo with Edit > Undo.
+    // Each returns a sentence saying what it did.
     internal static class Fixes
     {
-        // What a missing-parameter finding's Data holds: the names to add and their types.
+        // Data of a missing-parameter finding: names to add and their types.
         internal sealed class Parameters { public List<(string Name, AnimatorControllerParameterType Type)> Names = new List<(string, AnimatorControllerParameterType)>(); }
-        // Layers to remove by name (only when no Layer Control could be pointing at a layer index that would shift).
+        // Removed by name, only when no Layer Control could point at a layer index that would shift.
         internal sealed class Layers { public List<string> Names = new List<string>(); }
         internal sealed class Scripts { public List<GameObject> Objects = new List<GameObject>(); }
         // Reference fields showing "Missing": (component, property path).
         internal sealed class References { public List<(Object Component, string Path)> Fields = new List<(Object, string)>(); }
-        // Animator parameters to list in Expression Parameters, not synced (face tracking fills them locally over OSC).
+        // Animator parameters to list in Expression Parameters, unsynced (face tracking fills them locally over OSC).
         internal sealed class ExpressionAdds { public List<(string Name, AnimatorControllerParameterType Type)> Names = new List<(string, AnimatorControllerParameterType)>(); }
         // Curves animating things the avatar doesn't have.
         internal sealed class Curves { public List<(AnimationClip Clip, EditorCurveBinding Binding, bool ObjectReference)> Bindings = new List<(AnimationClip, EditorCurveBinding, bool)>(); }
-        // Texture assets (paths in Assets) whose import settings get Streaming Mipmaps turned on.
+        // Textures (paths in Assets) that get Streaming Mipmaps.
         internal sealed class Streaming { public List<string> Paths = new List<string>(); }
-        // The opt-in texture size cap, set on the avatar's Arclight Optimizer component.
-        internal sealed class CapTextures { public AvatarTextureOptimizer Component; }
-        // Scene objects whose active state differs from how the FX layer starts them in game, with the in-game state.
+        // Opt-in texture setting on the avatar's component: Compact Textures, or the size cap.
+        internal sealed class SmallerTextures { public AvatarTextureOptimizer Component; public bool Compact; }
+        // Scene objects whose active state differs from how FX starts them in game, with the in-game state.
         internal sealed class StartStates { public List<(GameObject Object, bool On)> Objects = new List<(GameObject, bool)>(); }
 
-        // A clip the fix may edit: its own .anim file in Assets (not inside a model, a controller or a read-only package).
+        // Its own .anim in Assets (not in a model, a controller or a read-only package).
         private static bool Editable(AnimationClip clip) => clip && AssetDatabase.IsMainAsset(clip) &&
             AssetDatabase.GetAssetPath(clip) is string path && path.StartsWith("Assets/", StringComparison.Ordinal) && path.EndsWith(".anim", StringComparison.OrdinalIgnoreCase);
 
-        // Not a file inside a package: those are read-only (VCC reinstalls them), so a fix there would not last.
+        // Package files are read-only (VCC reinstalls them): a fix there would not last.
         internal static bool Writable(Object asset) => !AssetDatabase.GetAssetPath(asset).StartsWith("Packages/", StringComparison.Ordinal);
 
-        // The asset files a fix changes, so they can be backed up first.
+        // Asset files a fix changes, to be backed up first.
         private static List<Object> Changes(Finding finding) =>
             finding.Data is Curves c ? c.Bindings.Select(b => b.Clip).Where(Editable).Distinct().Cast<Object>().ToList()
             : (finding.Data is Parameters || finding.Data is Layers || finding.Data is ExpressionAdds) && finding.Target && AssetDatabase.GetAssetPath(finding.Target).Length > 0 ? new List<Object> { finding.Target }
             : new List<Object>();
 
-        // The button label and action, or null when the finding has no safe fix (or what it would change is gone).
+        // Null when the finding has no safe fix, or its target is gone.
         internal static (string Label, Func<string> Apply)? For(Finding finding)
         {
             switch (finding.Data)
@@ -69,7 +69,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                         EditorUtility.SetDirty(controller);
                         return "Removed " + AvatarAnalyzer.N(removed, "layer") + " from " + controller.name + ".";
                     });
-                // Scene fixes only: on a prefab asset picked from the Project window they would change the file with no backup.
+                // Scene only: on a prefab asset picked in the Project window this would change the file with no backup.
                 case Scripts s when s.Objects.All(o => !o || !EditorUtility.IsPersistent(o)):
                     return ("Remove them", () =>
                     {
@@ -102,7 +102,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                             }
                         return "Cleared " + AvatarAnalyzer.N(cleared, "missing reference") + ". References to objects outside the avatar were left for you to point at the right object.";
                     });
-                case CapTextures c when c.Component:
+                case SmallerTextures c when c.Component && !EditorUtility.IsPersistent(c.Component):
+                    if (c.Compact) return ("Use Compact Textures", () =>
+                    {
+                        using (var serialized = new SerializedObject(c.Component))
+                        {
+                            serialized.FindProperty(nameof(AvatarTextureOptimizer.compactTextures)).boolValue = true;
+                            serialized.ApplyModifiedProperties(); // Recorded for Undo.
+                        }
+                        return "Turned on Compact Textures (PC only). Build, and check skin and hands close up.";
+                    });
                     return ("Set it to 1024 px", () =>
                     {
                         using (var serialized = new SerializedObject(c.Component))
@@ -128,6 +137,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                                 entry.FindPropertyRelative("name").stringValue = name;
                                 entry.FindPropertyRelative("valueType").intValue = type == AnimatorControllerParameterType.Int ? 0 : type == AnimatorControllerParameterType.Bool ? 2 : 1;
                                 entry.FindPropertyRelative("defaultValue").floatValue = 0;
+                                // A new entry starts as a copy of the last one, size and sign included.
+                                var bits = entry.FindPropertyRelative("bitWidth"); if (bits != null) bits.intValue = type == AnimatorControllerParameterType.Bool ? 1 : 8;
+                                var flipped = entry.FindPropertyRelative("flippedRepresentation"); if (flipped != null) flipped.boolValue = false;
                                 var saved = entry.FindPropertyRelative("saved"); if (saved != null) saved.boolValue = false;
                                 var synced = entry.FindPropertyRelative("networkSynced"); if (synced != null) synced.boolValue = false;
                                 added++;
@@ -136,8 +148,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                         }
                         return "Added " + AvatarAnalyzer.N(added, "parameter") + " to " + finding.Target.name + ", not synced (they use no synced bits).";
                     });
-                // An import setting, not a file edit: nothing is backed up, and the action says how to turn it back off. Only how the
-                // texture loads changes (mip levels stream in), never its pixels.
+                // Import setting, not a file edit: no backup; the action says how to turn it off. Changes only how the texture loads (mip levels
+                // stream in), never its pixels.
                 case Streaming st when st.Paths.Any(p => AssetImporter.GetAtPath(p) is TextureImporter i && !i.streamingMipmaps):
                     return ("Enable streaming", () =>
                     {
@@ -156,8 +168,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                         finally { AssetDatabase.StopAssetEditing(); }
                         return "Turned on Streaming Mipmaps on " + AvatarAnalyzer.N(changed.Count, "texture") + ": " + string.Join(", ", changed) + ". To undo, untick it in their import settings.";
                     });
-                // A scene edit only (never a prefab asset), undone with Edit > Undo: each object is turned on or off as the game
-                // starts it. In game the animator decides this anyway, so only what the scene shows changes.
+                // Scene edit only (never a prefab asset), undone with Edit > Undo. The card lists only objects every state of their toggle sets, so
+                // only what the scene shows changes.
                 case StartStates start when start.Objects.Count > 0 && start.Objects.All(o => !o.Object || !EditorUtility.IsPersistent(o.Object)):
                     return ("Match the game", () =>
                     {
@@ -180,7 +192,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                             var clip = group.Key;
                             Undo.RecordObject(clip, "Remove animations of missing things");
                             float length = clip.length;
-                            // Each curve's keys, so one can go back if the clip would get shorter: exit times and transitions follow its length.
+                            // Keys kept so a curve can go back if the clip would get shorter: exit times and transitions follow its length.
                             var saved = new List<(EditorCurveBinding Binding, bool ObjectReference, AnimationCurve Curve, ObjectReferenceKeyframe[] Keys, float End)>();
                             foreach (var (_, binding, objectReference) in group)
                             {
@@ -211,24 +223,36 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             }
         }
 
-        // Fix history: every fix is logged; a controller is copied before it changes, so it can be restored exactly after Unity's own
-        // Undo history is gone. Kept in the project (not the Optimizer's cache, which cleans itself).
+        // Every fix is logged; a controller is copied before it changes, so it can be restored exactly after Unity's Undo history is gone. In the
+        // project, not the Optimizer's cache, which cleans itself.
         internal static string Folder = "Assets/Arclight/Analyzer"; // Tests point it elsewhere.
         private static string HistoryFile => Folder + "/FixHistory.json";
 
         [Serializable] internal sealed class Entry { public string time, avatar, action, asset, backup, hashAfter; }
         [Serializable] private sealed class Log { public List<Entry> entries = new List<Entry>(); }
 
-        internal static List<Entry> History()
+        internal static List<Entry> History() => History(out _);
+
+        private static List<Entry> History(out bool unreadable)
         {
+            unreadable = false;
             try { return File.Exists(HistoryFile) ? JsonUtility.FromJson<Log>(File.ReadAllText(HistoryFile))?.entries ?? new List<Entry>() : new List<Entry>(); }
-            catch (Exception) { return new List<Entry>(); }
+            catch (Exception) { unreadable = true; return new List<Entry>(); }
         }
 
-        private static void Save(List<Entry> entries)
+        private static void Append(Entry entry)
         {
             Directory.CreateDirectory(Folder);
-            // Written whole to a side file, then swapped in, so a failed write never leaves half a history.
+            var entries = History(out bool unreadable);
+            if (unreadable)
+            {
+                // E.g. a merge conflict: mendable by hand, and only this file knows which backup belongs to which file.
+                string aside = Folder + "/FixHistory.broken-" + DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss") + ".json";
+                File.Move(HistoryFile, aside);
+                Debug.LogWarning("Arclight Analyzer: the fix history couldn't be read, so a new one was started. The old one is kept as " + aside + ".");
+            }
+            entries.Add(entry);
+            // Side file, then swap: a failed write never leaves half a history.
             string temporary = HistoryFile + ".tmp~";
             File.WriteAllText(temporary, JsonUtility.ToJson(new Log { entries = entries }, true));
             if (File.Exists(HistoryFile)) File.Replace(temporary, HistoryFile, null); else File.Move(temporary, HistoryFile);
@@ -240,16 +264,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             using (var sha = System.Security.Cryptography.SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(path))).Replace("-", "");
         }
 
-        // Saves every object in the asset's file (states, transitions and blend trees are separate sub-assets of a controller), so the
-        // file on disk holds any unsaved editor work.
+        // Saves every object in the file (a controller's states, transitions and blend trees are separate sub-assets), so the disk holds any unsaved
+        // editor work.
         private static void SaveFile(string path) => AssetDatabase.SaveAssetIfDirty(AssetDatabase.GUIDFromAssetPath(path));
 
         private static bool Unsaved(string path) => AssetDatabase.LoadAllAssetsAtPath(path).Any(o => o && EditorUtility.IsDirty(o));
 
-        // The asset files this fix would change, for a confirmation when another avatar also uses them.
+        // For a confirmation when another avatar also uses them.
         internal static List<string> Files(Finding finding) => Changes(finding).Select(AssetDatabase.GetAssetPath).ToList();
 
-        // Other avatars in the open scenes whose playable layers use one of these files (a shared controller, or a clip in one).
+        // Other avatars whose playable layers use one of these files (shared controller, or a clip in one): open scenes, project prefabs and closed
+        // scenes.
         internal static List<string> SharedWith(Finding finding, GameObject self)
         {
             var files = new HashSet<string>(Files(finding), StringComparer.Ordinal);
@@ -259,26 +284,37 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             {
                 var scene = UnityEngine.SceneManagement.SceneManager.GetSceneAt(i);
                 if (!scene.isLoaded) continue;
-                foreach (var descriptor in scene.GetRootGameObjects().SelectMany(g => g.GetComponentsInChildren<Component>(true)).Where(c => c && c.GetType().Name == "VRCAvatarDescriptor"))
+                foreach (var descriptor in scene.GetRootGameObjects().SelectMany(g => g.GetComponentsInChildren<Component>(true)).Where(Descriptor.Is))
                 {
                     if (descriptor.gameObject == self) continue;
                     var other = AvatarAnalyzer.Read(descriptor.gameObject);
                     var used = other.Playables.SelectMany(p => new[] { AssetDatabase.GetAssetPath(p.Controller) }
-                        .Concat(AvatarAnalyzer.ClipsOf(p.Controller).Select(AssetDatabase.GetAssetPath)))
+                        .Concat(AvatarAnalyzer.ClipsOf(p).Select(AssetDatabase.GetAssetPath)))
                         .Concat(other.ExpressionAsset ? new[] { AssetDatabase.GetAssetPath(other.ExpressionAsset) } : new string[0]);
                     if (used.Any(files.Contains)) others.Add(descriptor.gameObject.name);
                 }
             }
+            // The prefab this avatar is, or is an instance of, is the same avatar; a scene using the files only through it does not count.
+            string own = AssetDatabase.GetAssetPath(self && !EditorUtility.IsPersistent(self) ? PrefabUtility.GetCorrespondingObjectFromSource(self) : self);
+            foreach (string path in AssetDatabase.FindAssets("t:Prefab t:Scene", new[] { "Assets" }).Select(AssetDatabase.GUIDToAssetPath).Distinct())
+            {
+                if (path == own || UnityEngine.SceneManagement.SceneManager.GetSceneByPath(path).isLoaded || !AssetDatabase.GetDependencies(path, true).Any(files.Contains)) continue;
+                if (path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (AssetDatabase.GetDependencies(path, false).Where(d => d != own).SelectMany(d => AssetDatabase.GetDependencies(d, true)).Any(files.Contains)) others.Add(Path.GetFileName(path));
+                }
+                else if (AssetDatabase.LoadAssetAtPath<GameObject>(path) is GameObject prefab && prefab.GetComponentsInChildren<Component>(true).Any(Descriptor.Is)) others.Add(prefab.name);
+            }
             return others.Distinct().ToList();
         }
 
-        // A Remove or Clear acts only on what is still wrong now and was listed when you checked: the avatar can have changed since
-        // (a layer turned up, an object renamed back). Null when nothing is left to do. Adding fixes are safe to repeat as they are.
+        // A Remove or Clear acts only on what is still wrong now and was listed at the check: the avatar can have changed since (layer turned up,
+        // object renamed back). Null when nothing is left. Adding fixes are safe to repeat.
         internal static Finding Recheck(Finding shown, GameObject avatar)
         {
             if (!(shown.Data is Layers || shown.Data is Curves || shown.Data is Scripts || shown.Data is References || shown.Data is StartStates)) return shown;
             if (!avatar) return null;
-            var fresh = AvatarAnalyzer.Group(AvatarAnalyzer.Check(avatar)).FirstOrDefault(f => f.Key == shown.Key);
+            var fresh = AvatarAnalyzer.Group(AvatarAnalyzer.Check(avatar, images: false)).FirstOrDefault(f => f.Key == shown.Key);
             if (fresh == null || fresh.Data == null || fresh.Data.GetType() != shown.Data.GetType()) return null;
             int left;
             switch (fresh.Data)
@@ -302,19 +338,19 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             return left > 0 ? fresh : null;
         }
 
-        // Applies the finding's fix: backs up the files it changes, runs it, and logs it. Returns what was done.
+        // Backs up the files, runs the fix, logs it. Returns what was done.
         internal static string Apply(Finding finding, string avatar)
         {
             var fix = For(finding);
             if (!fix.HasValue) return null;
             var entry = new Entry { time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), avatar = avatar };
-            // Each file this fix changes is copied first; several files are kept one per line in asset, backup and hashAfter.
+            // Several files: one per line in asset, backup and hashAfter.
             var changes = Changes(finding);
             var assets = new List<string>();
             var backups = new List<string>();
             if (changes.Count > 0)
             {
-                // "Backups~" is hidden from Unity (no import, no .meta); a unique name keeps two fixes in the same second apart.
+                // "Backups~" is hidden from Unity (no import, no .meta); the unique name separates two fixes in the same second.
                 string folder = Folder + "/Backups~/" + DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss") + "_" + Guid.NewGuid().ToString("N").Substring(0, 6);
                 Directory.CreateDirectory(folder);
                 foreach (var asset in changes)
@@ -337,13 +373,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     foreach (string path in assets) SaveFile(path);
                     entry.hashAfter = string.Join("\n", assets.Select(Hash));
                 }
-                var entries = History();
-                entries.Add(entry);
-                Save(entries);
+                Append(entry);
             }
             catch (Exception e)
             {
-                // Saving or logging failed too: put the files back as they were and leave no orphan backup, so nothing changes unlogged.
+                // Also when saving or logging failed: restore the files and leave no orphan backup, so nothing changes unlogged.
                 for (int i = 0; i < assets.Count; i++) { File.Copy(backups[i], assets[i], true); AssetDatabase.ImportAsset(assets[i], ImportAssetOptions.ForceUpdate); }
                 if (backups.Count > 0) Directory.Delete(Path.GetDirectoryName(backups[0]), true);
                 return "The fix failed and nothing was changed" + (assets.Count == 0 && entry.action != null ? " in the files (use Edit > Undo for the scene)" : "") + ": " + e.Message;
@@ -351,20 +385,20 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             return entry.action;
         }
 
-        // Puts the backed-up controller back. False when the user declines because it changed since the fix (or the backup is gone).
+        // False when the user declines because it changed since the fix, or the backup is gone.
         internal static bool Restore(Entry entry, bool ask = true)
         {
             if (!CanRestore(entry)) return false;
             var assets = entry.asset.Split('\n');
             var backups = entry.backup.Split('\n');
             var hashes = (entry.hashAfter ?? "").Split('\n');
-            // Unsaved edits in the editor count as changes too: restoring would throw them away.
+            // Unsaved editor edits count: restoring would throw them away.
             bool changedSince = assets.Select((a, i) => i >= hashes.Length || Unsaved(a) || Hash(a) != hashes[i]).Any(c => c);
             if (ask && changedSince &&
                 !EditorUtility.DisplayDialog("Restore " + Label(entry) + "?",
                     "It was changed after this fix (saved or not). Restoring puts back the version from before the fix, so those later changes are lost too.", "Restore", "Cancel"))
                 return false;
-            // The current files are kept in memory until every file is back and the history is written: a failure puts them all back.
+            // Current files stay in memory until every file is back and the history is written: a failure puts them all back.
             foreach (string asset in assets) SaveFile(asset);
             var current = assets.Select(a => File.ReadAllBytes(a)).ToArray();
             try
@@ -374,9 +408,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     File.Copy(backups[i], assets[i], true);
                     AssetDatabase.ImportAsset(assets[i], ImportAssetOptions.ForceUpdate);
                 }
-                var entries = History();
-                entries.Add(new Entry { time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), avatar = entry.avatar, action = "Restored " + Label(entry) + " to before: " + entry.action });
-                Save(entries);
+                Append(new Entry { time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), avatar = entry.avatar, action = "Restored " + Label(entry) + " to before: " + entry.action });
             }
             catch (Exception e)
             {
@@ -387,7 +419,6 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             return true;
         }
 
-        // Every backed-up file of the entry is still there.
         internal static bool CanRestore(Entry entry) =>
             !string.IsNullOrEmpty(entry.backup) && !string.IsNullOrEmpty(entry.asset) &&
             entry.backup.Split('\n').All(File.Exists) && entry.asset.Split('\n').All(File.Exists) && entry.backup.Split('\n').Length == entry.asset.Split('\n').Length;
@@ -399,12 +430,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             return assets.Length == 1 ? Path.GetFileName(assets[0]) : assets.Length + " files";
         }
 
-        // Backups live in "Backups~" (hidden from Unity); older versions used "Backups".
+        // Older versions used "Backups"; "Backups~" is hidden from Unity.
         private static IEnumerable<string> BackupFolders() => new[] { Folder + "/Backups~", Folder + "/Backups" }.Where(Directory.Exists);
 
         internal static long BackupBytes() => BackupFolders().Sum(f => new DirectoryInfo(f).GetFiles("*.bak", SearchOption.AllDirectories).Sum(x => x.Length));
 
-        // Deletes backups older than the given number of days; their history entries stay, without Restore.
+        // Their history entries stay, without Restore.
         internal static int DeleteBackups(int olderThanDays)
         {
             int deleted = 0;

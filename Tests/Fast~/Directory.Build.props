@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- Build output stays out of the package. -->
+    <BaseIntermediateOutputPath>$([System.IO.Path]::GetTempPath())arclight-fast/obj/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$([System.IO.Path]::GetTempPath())arclight-fast/bin/</BaseOutputPath>
+  </PropertyGroup>
+</Project>

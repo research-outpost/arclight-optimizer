@@ -8,28 +8,65 @@ using UnityEngine.Rendering;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Runs on the build avatar among the avatar-wide passes. Object references on the avatar's components are rewritten
-    // through one replacement map. A reference this does not rewrite (an animation curve, an animator behaviour)
-    // keeps its own identical original, so the avatar never looks or sounds different; it only saves less.
-    //  - Duplicate meshes: identical vertex and index buffers, vertex layout, submeshes, bounds, bind poses,
-    //    bone weights and blend shapes. The first mesh found keeps every use. A mesh with Read/Write off (the norm on
-    //    VRChat avatars) cannot be compared that way, so it merges only with the same sub-asset of a byte-identical
-    //    source file with identical import settings (see MeshFileSignature), like duplicate audio.
-    //  - Duplicate audio clips: byte-identical source files with identical import settings (the .meta file
-    //    without its GUID, user data and asset-bundle lines), which import to identical audio.
-    //  - Index compaction: a mesh whose 32-bit indices all fit in 16 bits is replaced by a copy with a 16-bit
-    //    index buffer and the same submeshes. Its triangles are compared with the original before it is used.
+    // Runs on the build avatar among the avatar-wide passes and rewrites object references on components. What the animator names itself (animation
+    // curves, Play Audio behaviours) is not rewritten and stays in the build, so nothing takes its place on a component: both would be uploaded.
+    // - Duplicate meshes: identical vertex and index buffers, vertex layout, submeshes, bounds, bind poses, bone weights and blend shapes; the first
+    //   found keeps every use. Read/Write off (the norm on VRChat avatars) cannot be compared that way: those merge by source file (see
+    //   MeshFileSignature).
+    // - Duplicate audio: byte-identical source files with identical import settings import to identical audio.
+    // - Index compaction: a mesh whose 32-bit indices all fit in 16 bits gets a copy with a 16-bit index buffer, same submeshes, triangles compared
+    //   with the original first.
     // Source assets are never edited; copies live in memory and NDMF saves them with the build.
     internal static class MeshAndAudioOptimizer
     {
+        internal static Pass Step(Result totals) => new Direct(nameof(MeshAndAudioOptimizer), e =>
+        {
+            var monoVetoed = AudioSettingsAnimated(e.Avatar);
+            bool mono = e.Settings.Audio && monoVetoed != null;
+            Run(e.Avatar.Root, e.Settings.MergeDuplicates, e.Settings.Meshes, ReplacementRegistry.Register, e.Avatar.HeldByAnimator, mono, monoVetoed, e.Settings.CompressAudio, e.Settings.AudioQuality, totals);
+            if (mono || e.Settings.CompressAudio) BuildWarnings.Try("schedule the cleanup of the cache", () => CacheCleanup.Schedule(AutomaticTextureOptimizer.CacheFolder));
+            return totals.Meshes + totals.AudioClips + totals.Compacted + totals.MonoAudio + totals.CompressedAudio > 0;
+        }, Needs.Nothing, s => true);
+
+        // Mono +3 dB matches stereo only for the source settings it was measured with: animation of an AudioSource or VRC Spatial Audio Source
+        // setting other than volume, pitch, mute, enabling the AudioSource or the clip itself turns the conversion off for every clip a source on
+        // that object holds, not for other sources. NDMF marker clips stand for the platform's proxy motions, which hold no audio bindings. Null when
+        // the animation cannot be read: nothing is converted.
+        private static readonly HashSet<string> NeutralAudioProperties = new HashSet<string>(StringComparer.Ordinal)
+            { "m_Volume", "m_Pitch", "m_Mute", "m_Enabled", "m_audioClip", "Gain" };
+
+        private static HashSet<GameObject> AudioSettingsAnimated(AvatarAnalysis analysis)
+        {
+            bool Changes(EditorCurveBinding binding) => binding.type != null &&
+                (typeof(AudioSource).IsAssignableFrom(binding.type) || AudioMonoConverter.IsVrcSpatialSource(binding.type)) &&
+                (!NeutralAudioProperties.Contains(binding.propertyName ?? "") || binding.propertyName == "m_Enabled" && AudioMonoConverter.IsVrcSpatialSource(binding.type));
+            if (!analysis.Complete) return null;
+            // A binding whose path reaches no object drives nothing.
+            return new HashSet<GameObject>(analysis.Bindings.Where(b => Changes(b.Curve) && b.Target is Component c && c).Select(b => ((Component)b.Target).gameObject));
+        }
+
         internal sealed class Result
         {
             public int Meshes, AudioClips, Compacted, MonoAudio, CompressedAudio, Stripped, FrozenShapes, MergedSkinned, MergedInto;
             // Plain MeshRenderers merged into skinned meshes (SkinnedMeshMerger rigid members); not counted in MergedSkinned.
             public int MergedRigid;
-            // Mesh bytes are uncompressed vertex and index data; audio bytes are estimated bundle sizes.
+            // Mesh: uncompressed vertex and index data. Audio: estimated bundle sizes.
             public long MeshBytes, AudioBytes;
             public int AudioUnmeasured;
+            // Material contacts that followed a skinned merge.
+            public int Contacts;
+            // Other passes that save mesh data, told in the same line.
+            internal void Add(BlendShapeFreezer.Result frozen) { FrozenShapes += frozen.Frozen + frozen.Removed; MeshBytes += frozen.Bytes; }
+            internal void Add(SkinnedMeshMerger.Result merged)
+            {
+                MergedRigid += merged.Rigid;
+                MergedSkinned += merged.Merged - merged.Rigid;
+                MergedInto += merged.Into;
+                Contacts += merged.Contacts;
+            }
+            internal void Add(VertexStreamStripper.Result stripped) { Stripped += stripped.Meshes; MeshBytes += stripped.Bytes; }
+            internal string MergedRenderers => OptimizationLog.Plural(MergedSkinned, "skinned mesh", "skinned meshes") +
+                (MergedRigid > 0 ? " and " + OptimizationLog.Plural(MergedRigid, "static mesh", "static meshes") : "");
             public bool Changed => Meshes + AudioClips + Compacted + MonoAudio + CompressedAudio + Stripped + FrozenShapes + MergedSkinned + MergedRigid > 0;
             public override string ToString() =>
                 string.Join("; ", new[]
@@ -41,39 +78,39 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     CompressedAudio > 0 ? "compressed " + OptimizationLog.Plural(CompressedAudio, "audio clip") : null,
                     Stripped > 0 ? "removed unused vertex data from " + OptimizationLog.Plural(Stripped, "mesh", "meshes") : null,
                     FrozenShapes > 0 ? "baked or removed " + OptimizationLog.Plural(FrozenShapes, "blend shape") : null,
-                    MergedSkinned + MergedRigid > 0 ? "merged " + OptimizationLog.Plural(MergedSkinned, "skinned mesh", "skinned meshes") +
-                        (MergedRigid > 0 ? " and " + OptimizationLog.Plural(MergedRigid, "static mesh", "static meshes") : "") + " into " + MergedInto : null,
+                    MergedSkinned + MergedRigid > 0 ? "merged " + MergedRenderers + " into " + MergedInto : null,
                 }.Where(part => part != null));
         }
 
         // monoAudio: convert qualifying identical-channel stereo clips. Callers pass false when animation can change
         // an AudioSource's or VRC Spatial Audio Source's playback settings, since sources are judged on stored values.
+        // held: what the animator names itself (AvatarAnalysis.HeldByAnimator).
         // compressAudio: opt-in Vorbis re-encode of uncompressed clips (AudioCompressor); audioQuality is 0..1.
-        internal static Result Run(GameObject root, bool merge, bool compact, Action<UnityEngine.Object, UnityEngine.Object> register,
-            bool monoAudio = false, ICollection<GameObject> monoVetoed = null, bool compressAudio = false, float audioQuality = .7f)
+        internal static Result Run(GameObject root, bool merge, bool compact, Action<UnityEngine.Object, UnityEngine.Object> register, HashSet<UnityEngine.Object> held,
+            bool monoAudio = false, ICollection<GameObject> monoVetoed = null, bool compressAudio = false, float audioQuality = .7f, Result result = null)
         {
-            var result = new Result();
-            // Components under an Arclight Exclude keep their own meshes and clips (identical copies stay identical), and a mesh
-            // or clip they share with other components is left alone for those too.
+            result = result ?? new Result();
+            // Components under an Arclight Exclude keep their own meshes and clips (identical copies stay identical); one they share with other
+            // components is left alone for those too.
             var all = root.GetComponentsInChildren<Component>(true).Where(c => c && !(c is Transform)).ToArray();
             var components = all.Where(c => !Exclusions.Excluded(c)).ToArray();
-            var excluded = new HashSet<UnityEngine.Object>(References(all.Where(Exclusions.Excluded).ToArray()));
-            var references = References(components).Where(r => !excluded.Contains(r)).ToList();
+            var excluded = new HashSet<UnityEngine.Object>(Named(all.Where(Exclusions.Excluded).ToArray()));
+            // Of identical ones the first stays, so what the animator holds comes first.
+            var references = Named(components).Where(r => !excluded.Contains(r)).OrderBy(r => held.Contains(r) ? 0 : 1).ToList();
             var replace = new Dictionary<UnityEngine.Object, UnityEngine.Object>();
             if (merge)
             {
                 BuildTimings.Step("Duplicate meshes");
-                // Signatures read vertex data: a non-readable mesh's reads come back empty, which would let two
-                // different-shaped meshes signature-merge as identical.
-                result.Meshes = MergeIdentical(references.OfType<Mesh>().Where(m => m.isReadable), MeshSignature, replace, MeshShape);
-                // Read/Write-off meshes: by source file identity, never by reading a vertex stream. Kept apart from the
-                // readable set, so a readable mesh and a non-readable one never replace each other.
+                // Signatures read vertex data: a non-readable mesh's reads come back empty, so different meshes would merge as identical.
+                result.Meshes = MergeIdentical(references.OfType<Mesh>().Where(m => m.isReadable), MeshSignature, replace, held, MeshCopy.Shape);
+                // Read/Write-off meshes: by source file identity, never by reading a vertex stream. Kept apart from the readable set: a readable and
+                // a non-readable mesh never replace each other.
                 var fileHashes = new Dictionary<string, string>(StringComparer.Ordinal);
-                result.Meshes += MergeIdentical(references.OfType<Mesh>().Where(m => !m.isReadable), m => MeshFileSignature(m, fileHashes), replace, MeshFileShape);
+                result.Meshes += MergeIdentical(references.OfType<Mesh>().Where(m => !m.isReadable), m => MeshFileSignature(m, fileHashes), replace, held, MeshFileShape);
                 BuildTimings.Step("Duplicate audio");
-                result.AudioClips = MergeIdentical(references.OfType<AudioClip>(), AudioSignature, replace, AudioShape);
+                result.AudioClips = MergeIdentical(references.OfType<AudioClip>(), AudioSignature, replace, held, AudioShape);
                 foreach (var dropped in replace.Keys)
-                    if (dropped is Mesh mesh) result.MeshBytes += MeshBytes(mesh);
+                    if (dropped is Mesh mesh) result.MeshBytes += MeshCopy.Bytes(mesh);
                     else if (dropped is AudioClip clip)
                     {
                         if (TryMeasure(clip, out long bytes)) result.AudioBytes += bytes;
@@ -82,11 +119,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
             BuildTimings.Step("Index compaction");
             if (compact)
-                foreach (var mesh in references.OfType<Mesh>().Where(m => !replace.ContainsKey(m)).ToArray())
+                foreach (var mesh in references.OfType<Mesh>().Where(m => !replace.ContainsKey(m) && !held.Contains(m)).ToArray())
                 {
                     var copy = Compact(mesh);
                     if (!copy) continue;
-                    result.MeshBytes += 2 * IndexCount(mesh);
+                    result.MeshBytes += 2 * MeshCopy.Indices(mesh);
                     // Duplicates already pointed at this mesh follow it to the compact copy.
                     foreach (var key in replace.Where(p => p.Value == mesh).Select(p => p.Key).ToArray()) replace[key] = copy;
                     replace.Add(mesh, copy);
@@ -97,76 +134,35 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 foreach (var pair in replace) register(pair.Key, pair.Value);
                 Rewrite(components, replace);
             }
-            Dictionary<AudioClip, AudioClip> mono = null;
             if (monoAudio)
             {
                 BuildTimings.Step("Mono audio");
                 // Judged after merging, on the clips the components now hold.
-                mono = AudioMonoConverter.Convert(ClipReferences(components).Where(r => !excluded.Contains(r.Item2)).ToList(), monoVetoed);
-                if (mono.Count > 0)
-                {
-                    foreach (var pair in mono)
-                        if (TryMeasure(pair.Key, out long stereo) && TryMeasure(pair.Value, out long single)) result.AudioBytes += stereo - single;
-                        else result.AudioUnmeasured++;
-                    var monoReplace = mono.ToDictionary(p => (UnityEngine.Object)p.Key, p => (UnityEngine.Object)p.Value);
-                    foreach (var pair in monoReplace) register(pair.Key, pair.Value);
-                    Rewrite(components, monoReplace);
-                    result.MonoAudio = mono.Count;
-                }
+                var mono = AudioMonoConverter.Convert(ClipReferences(components).Where(r => !excluded.Contains(r.Item2) && !held.Contains(r.Item2)).ToList(), monoVetoed);
+                result.MonoAudio = Swap(mono);
             }
             if (compressAudio)
             {
                 BuildTimings.Step("Audio compression");
-                // Judged after mono: the clips the components now hold, minus the copies that pass just made, so two
-                // replacements never chain. Excluded objects keep their clips (see the class doc).
-                var clips = ClipReferences(components).Where(r => !excluded.Contains(r.Item2)).ToList();
-                var skip = new HashSet<AudioClip>(mono != null ? mono.Values : Enumerable.Empty<AudioClip>());
-                var compressed = AudioCompressor.Convert(clips, audioQuality, skip);
-                if (compressed.Count > 0)
-                {
-                    foreach (var pair in compressed)
-                        if (TryMeasure(pair.Key, out long sourceBytes) && TryMeasure(pair.Value, out long copyBytes)) result.AudioBytes += sourceBytes - copyBytes;
-                        else result.AudioUnmeasured++;
-                    var audioReplace = compressed.ToDictionary(p => (UnityEngine.Object)p.Key, p => (UnityEngine.Object)p.Value);
-                    foreach (var pair in audioReplace) register(pair.Key, pair.Value);
-                    Rewrite(components, audioReplace);
-                    result.CompressedAudio = compressed.Count;
-                }
+                // Judged after mono, on the clips the components hold by then: a mono copy of an uncompressed clip is uncompressed too. Excluded
+                // objects keep their clips.
+                var clips = ClipReferences(components).Where(r => !excluded.Contains(r.Item2) && !held.Contains(r.Item2)).ToList();
+                var compressed = AudioCompressor.Convert(clips, audioQuality);
+                result.CompressedAudio = Swap(compressed);
             }
             return result;
-        }
 
-        // Texture streaming picks a texture's mip from its renderer's mesh UV distribution metric, which Unity computes only when it
-        // imports a mesh; a mesh built with new Mesh() has none. A mesh built from others gets, per UV channel, the largest metric
-        // of its sources (each source keeps its own vertex positions and UVs, or moves only rigidly), so none of their textures is
-        // streamed at less detail than before; a mesh with the same triangles gets exactly its source's.
-        internal static void KeepUvDensity(Mesh built, IEnumerable<Mesh> sources)
-        {
-            var list = sources.Where(m => m).ToList();
-            using (var serialized = new UnityEditor.SerializedObject(built))
+            int Swap(Dictionary<AudioClip, AudioClip> copies)
             {
-                for (int channel = 0; channel < 2; channel++)
+                foreach (var pair in copies)
                 {
-                    var metric = serialized.FindProperty("m_MeshMetrics[" + channel + "]");
-                    if (metric != null && list.Count > 0) metric.floatValue = list.Max(m => m.GetUVDistributionMetric(channel));
+                    if (TryMeasure(pair.Key, out long before) && TryMeasure(pair.Value, out long after)) result.AudioBytes += before - after;
+                    else result.AudioUnmeasured++;
+                    register(pair.Key, pair.Value);
                 }
-                serialized.ApplyModifiedPropertiesWithoutUndo();
+                if (copies.Count > 0) Rewrite(components, copies.ToDictionary(p => (UnityEngine.Object)p.Key, p => (UnityEngine.Object)p.Value));
+                return copies.Count;
             }
-        }
-
-        // Vertex streams plus index buffer; blend shapes are not counted, so merged meshes report a lower bound.
-        internal static long MeshBytes(Mesh mesh)
-        {
-            long bytes = 0;
-            for (int stream = 0; stream < mesh.vertexBufferCount; stream++) bytes += (long)mesh.GetVertexBufferStride(stream) * mesh.vertexCount;
-            return bytes + IndexCount(mesh) * (mesh.indexFormat == IndexFormat.UInt16 ? 2 : 4);
-        }
-
-        private static long IndexCount(Mesh mesh)
-        {
-            long count = 0;
-            for (int i = 0; i < mesh.subMeshCount; i++) count += mesh.GetIndexCount(i);
-            return count;
         }
 
         private static bool TryMeasure(AudioClip clip, out long bytes)
@@ -176,60 +172,22 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return !string.IsNullOrEmpty(path) && BundleSizeEstimator.TryMeasure(path, out bytes);
         }
 
-        private static List<(Component, AudioClip)> ClipReferences(Component[] components)
-        {
-            var list = new List<(Component, AudioClip)>();
-            foreach (var component in components)
-                using (var serialized = new SerializedObject(component))
-                {
-                    var iterator = serialized.GetIterator();
-                    while (iterator.Next(true))
-                        if (iterator.propertyType == SerializedPropertyType.ObjectReference && iterator.objectReferenceValue is AudioClip clip && clip)
-                            list.Add((component, clip));
-                }
-            return list;
-        }
+        private static List<(Component, AudioClip)> ClipReferences(Component[] components) =>
+            components.SelectMany(c => References.In(c).Select(f => (c, f.objectReferenceValue as AudioClip))).Where(r => r.Item2).ToList();
 
-        // Distinct objects referenced by the components, in component order.
-        private static List<UnityEngine.Object> References(Component[] components)
-        {
-            var seen = new HashSet<UnityEngine.Object>();
-            var list = new List<UnityEngine.Object>();
-            foreach (var component in components)
-                using (var serialized = new SerializedObject(component))
-                {
-                    var iterator = serialized.GetIterator();
-                    while (iterator.Next(true))
-                        if (iterator.propertyType == SerializedPropertyType.ObjectReference &&
-                            iterator.objectReferenceValue && seen.Add(iterator.objectReferenceValue))
-                            list.Add(iterator.objectReferenceValue);
-                }
-            return list;
-        }
+        private static List<UnityEngine.Object> Named(Component[] components) => components.SelectMany(References.In).Select(f => f.objectReferenceValue).Distinct().ToList();
 
         private static void Rewrite(Component[] components, Dictionary<UnityEngine.Object, UnityEngine.Object> replace)
         {
-            foreach (var component in components)
-                using (var serialized = new SerializedObject(component))
-                {
-                    bool changed = false;
-                    var iterator = serialized.GetIterator();
-                    while (iterator.Next(true))
-                        if (iterator.propertyType == SerializedPropertyType.ObjectReference && iterator.objectReferenceValue &&
-                            replace.TryGetValue(iterator.objectReferenceValue, out var keeper))
-                        {
-                            iterator.objectReferenceValue = keeper;
-                            changed = true;
-                        }
-                    if (changed) serialized.ApplyModifiedPropertiesWithoutUndo();
-                }
+            foreach (var field in components.SelectMany(References.In))
+                if (replace.TryGetValue(field.objectReferenceValue, out var keeper)) field.objectReferenceValue = keeper;
         }
 
-        // Points each object at the first identical one; returns how many were replaced. Null signatures never merge.
-        // shape: a cheap key that identical items always share; an item whose shape no other item has cannot be a duplicate, so
-        // its full signature (every vertex and blend shape delta, for a mesh) is never read.
+        // Points each object at the first identical one, except those that stay in the build anyway (held); returns how many. Null signatures never
+        // merge. shape: a cheap key identical items always share; an item with a unique shape skips its full signature (for a mesh, every vertex and
+        // blend shape delta).
         private static int MergeIdentical<T>(IEnumerable<T> items, Func<T, byte[]> signature,
-            Dictionary<UnityEngine.Object, UnityEngine.Object> replace, Func<T, string> shape = null) where T : UnityEngine.Object
+            Dictionary<UnityEngine.Object, UnityEngine.Object> replace, HashSet<UnityEngine.Object> held, Func<T, string> shape = null) where T : UnityEngine.Object
         {
             if (shape != null)
             {
@@ -239,30 +197,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 var shared = new HashSet<string>(shapes.Values.Where(s => s != null).GroupBy(s => s, StringComparer.Ordinal).Where(g => g.Count() > 1).Select(g => g.Key), StringComparer.Ordinal);
                 items = list.Where(item => shapes[item] == null || shared.Contains(shapes[item]));
             }
-            var keepers = new Dictionary<string, List<(T Item, byte[] Data)>>(StringComparer.Ordinal);
+            byte[] Signature(T item) { try { return signature(item); } catch (Exception) { return null; } }
             int merged = 0;
-            foreach (var item in items)
-            {
-                byte[] data;
-                try { data = signature(item); }
-                catch (Exception) { continue; }
-                if (data == null) continue;
-                string hash = FingerprintService.Hash(data);
-                if (!keepers.TryGetValue(hash, out var bucket)) keepers.Add(hash, bucket = new List<(T, byte[])>());
-                var keeper = bucket.FirstOrDefault(k => k.Data.SequenceEqual(data)).Item;
-                if (keeper == null) bucket.Add((item, data));
-                else { replace.Add(item, keeper); merged++; }
-            }
+            foreach (var pair in Duplicates.Of(items, Signature).Where(p => !held.Contains(p.Key))) { replace.Add(pair.Key, pair.Value); merged++; }
             return merged;
-        }
-
-        // Counts and layout that MeshSignature also writes, so identical meshes always share it.
-        internal static string MeshShape(Mesh mesh)
-        {
-            long indices = 0;
-            for (int i = 0; i < mesh.subMeshCount; i++) indices += mesh.GetIndexCount(i);
-            return mesh.vertexCount + "|" + (int)mesh.indexFormat + "|" + mesh.subMeshCount + "|" + indices + "|" + mesh.blendShapeCount + "|" +
-                string.Join(",", mesh.GetVertexAttributes().Select(a => (int)a.attribute + ":" + (int)a.format + ":" + a.dimension + ":" + a.stream));
         }
 
         internal static byte[] MeshSignature(Mesh mesh)
@@ -272,10 +210,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             using (var array = MeshUtility.AcquireReadOnlyMeshData(mesh))
             {
                 var data = array[0];
-                writer.Write((int)data.indexFormat); writer.Write(data.vertexCount); writer.Write(data.vertexBufferCount);
-                // Texture streaming picks mips from the UV distribution metrics, so meshes that differ only there stay apart.
-                using (var serialized = new SerializedObject(mesh))
-                    for (int channel = 0; channel < 2; channel++) writer.Write(serialized.FindProperty("m_MeshMetrics[" + channel + "]")?.floatValue ?? -1);
+                writer.Write((int)MeshUtility.GetMeshCompression(mesh)); writer.Write((int)data.indexFormat); writer.Write(data.vertexCount); writer.Write(data.vertexBufferCount);
                 foreach (var attribute in mesh.GetVertexAttributes())
                 {
                     writer.Write((int)attribute.attribute); writer.Write((int)attribute.format);
@@ -283,40 +218,22 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 }
                 for (int s = 0; s < data.vertexBufferCount; s++) writer.Write(data.GetVertexData<byte>(s).ToArray());
                 writer.Write(data.GetIndexData<byte>().ToArray());
-                writer.Write(data.subMeshCount);
-                for (int i = 0; i < data.subMeshCount; i++)
-                {
-                    var d = data.GetSubMesh(i);
-                    writer.Write((int)d.topology); writer.Write(d.indexStart); writer.Write(d.indexCount); writer.Write(d.baseVertex);
-                    writer.Write(d.firstVertex); writer.Write(d.vertexCount); Write(writer, d.bounds);
-                }
-                Write(writer, mesh.bounds);
-                var bindposes = mesh.bindposes;
-                writer.Write(bindposes.Length);
-                foreach (var pose in bindposes) for (int k = 0; k < 16; k++) writer.Write(pose[k]);
+                WriteShape(writer, mesh);
                 writer.Write(mesh.GetBonesPerVertex().ToArray());
                 foreach (var weight in mesh.GetAllBoneWeights()) { writer.Write(weight.boneIndex); writer.Write(weight.weight); }
                 writer.Write(mesh.blendShapeCount);
-                var deltas = new[] { new Vector3[mesh.vertexCount], new Vector3[mesh.vertexCount], new Vector3[mesh.vertexCount] };
-                for (int shape = 0; shape < mesh.blendShapeCount; shape++)
+                foreach (var (shape, frame, positions, normals, tangents) in MeshCopy.Frames(mesh))
                 {
-                    writer.Write(mesh.GetBlendShapeName(shape));
-                    int frames = mesh.GetBlendShapeFrameCount(shape);
-                    writer.Write(frames);
-                    for (int frame = 0; frame < frames; frame++)
-                    {
-                        writer.Write(mesh.GetBlendShapeFrameWeight(shape, frame));
-                        mesh.GetBlendShapeFrameVertices(shape, frame, deltas[0], deltas[1], deltas[2]);
-                        foreach (var set in deltas) foreach (var v in set) { writer.Write(v.x); writer.Write(v.y); writer.Write(v.z); }
-                    }
+                    writer.Write(mesh.GetBlendShapeName(shape)); writer.Write(mesh.GetBlendShapeFrameWeight(shape, frame));
+                    foreach (var set in new[] { positions, normals, tangents }) foreach (var v in set) { writer.Write(v.x); writer.Write(v.y); writer.Write(v.z); }
                 }
                 writer.Flush();
                 return stream.ToArray();
             }
         }
 
-        // For a mesh with Read/Write off: the source file's length, its import settings and the mesh's identity inside the
-        // file. Null (compared in full, which then returns no signature) for meshes that are not imported files.
+        // For a mesh with Read/Write off: source file length, import settings and the mesh's identity inside the file. Null (compared in full, which
+        // then returns no signature) for meshes that are not imported files.
         internal static string MeshFileShape(Mesh mesh)
         {
             string path = AssetDatabase.GetAssetPath(mesh);
@@ -324,12 +241,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return new FileInfo(LongPath.For(path)).Length + "|" + localId + "|" + FingerprintService.Hash(System.Text.Encoding.UTF8.GetBytes(AudioSettingsLines(path)));
         }
 
-        // A byte-identical model (or mesh asset) file with identical import settings (the .meta without its GUID, user data and
-        // asset-bundle lines) imports to identical meshes, and the same local file ID names the same mesh in each copy. So two
-        // Read/Write-off meshes that agree on all three are the same mesh, proven without reading a vertex (their getters come
-        // back empty). The counts, layout, bounds, bind poses and blend shape names Unity keeps for every mesh are compared
-        // too. Null (never merged) for generated and scene meshes, built-in meshes and anything that is not a model or mesh
-        // asset file; fileHashes holds each file's hash for the run.
+        // Byte-identical model (or mesh asset) files with identical import settings import to identical meshes, and the same local file ID names the
+        // same mesh in each: proof without reading a vertex (Read/Write-off getters come back empty). The counts, layout, bounds, bind poses and
+        // blend shape names Unity keeps for every mesh are compared too. Null (never merged) for generated, scene and built-in meshes and anything
+        // not a model or mesh asset file; fileHashes holds each file's hash for the run.
         internal static byte[] MeshFileSignature(Mesh mesh, Dictionary<string, string> fileHashes = null)
         {
             string path = AssetDatabase.GetAssetPath(mesh);
@@ -347,23 +262,31 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             using (var writer = new BinaryWriter(stream))
             {
                 writer.Write("file-v1"); writer.Write(localId); writer.Write(hash); writer.Write(AudioSettingsLines(path));
-                writer.Write(mesh.name); writer.Write(MeshShape(mesh));
-                for (int i = 0; i < mesh.subMeshCount; i++)
-                {
-                    var d = mesh.GetSubMesh(i);
-                    writer.Write((int)d.topology); writer.Write(d.indexStart); writer.Write(d.indexCount); writer.Write(d.baseVertex);
-                    writer.Write(d.firstVertex); writer.Write(d.vertexCount); Write(writer, d.bounds);
-                }
-                Write(writer, mesh.bounds);
-                var bindposes = mesh.bindposes;
-                writer.Write(bindposes.Length);
-                foreach (var pose in bindposes) for (int k = 0; k < 16; k++) writer.Write(pose[k]);
+                writer.Write(mesh.name); writer.Write(MeshCopy.Shape(mesh));
+                WriteShape(writer, mesh);
                 for (int shape = 0; shape < mesh.blendShapeCount; shape++) writer.Write(mesh.GetBlendShapeName(shape));
-                using (var serialized = new SerializedObject(mesh))
-                    for (int channel = 0; channel < 2; channel++) writer.Write(serialized.FindProperty("m_MeshMetrics[" + channel + "]")?.floatValue ?? -1);
                 writer.Flush();
                 return stream.ToArray();
             }
+        }
+
+        // What Unity keeps for every mesh, readable or not.
+        private static void WriteShape(BinaryWriter writer, Mesh mesh)
+        {
+            writer.Write(mesh.subMeshCount);
+            for (int i = 0; i < mesh.subMeshCount; i++)
+            {
+                var d = mesh.GetSubMesh(i);
+                writer.Write((int)d.topology); writer.Write(d.indexStart); writer.Write(d.indexCount); writer.Write(d.baseVertex);
+                writer.Write(d.firstVertex); writer.Write(d.vertexCount); Write(writer, d.bounds);
+            }
+            Write(writer, mesh.bounds);
+            var bindposes = mesh.bindposes;
+            writer.Write(bindposes.Length);
+            foreach (var pose in bindposes) for (int k = 0; k < 16; k++) writer.Write(pose[k]);
+            // Texture streaming picks mips from the UV distribution metrics: meshes that differ only there stay apart.
+            using (var serialized = new SerializedObject(mesh))
+                for (int channel = 0; channel < 2; channel++) writer.Write(serialized.FindProperty("m_MeshMetrics[" + channel + "]")?.floatValue ?? -1);
         }
 
         private static void Write(BinaryWriter writer, Bounds bounds)
@@ -372,8 +295,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             writer.Write(bounds.extents.x); writer.Write(bounds.extents.y); writer.Write(bounds.extents.z);
         }
 
-        // Source file length and import settings (.meta minus the per-clip lines), so clips that could import
-        // identically always share this cheap shape; only shape collisions get the full read in AudioSignature.
+        // Source file length and import settings: clips that could import identically always share this cheap shape; only shape collisions get the
+        // full read in AudioSignature.
         internal static string AudioShape(AudioClip clip)
         {
             string path = AssetDatabase.GetAssetPath(clip);
@@ -381,8 +304,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return new FileInfo(path).Length + "|" + FingerprintService.Hash(System.Text.Encoding.UTF8.GetBytes(AudioSettingsLines(path)));
         }
 
-        // The .meta without the lines that differ per clip (GUID, user data, asset-bundle assignment): what is left
-        // is the import settings that make two files import to identical audio.
+        // The .meta without the lines that differ per clip (GUID, user data, asset-bundle assignment): the import settings.
         private static string AudioSettingsLines(string path) => string.Join("\n",
             File.ReadAllText(LongPath.For(path + ".meta")).Replace("\r\n", "\n").Split('\n')
                 .Where(line => !line.StartsWith("guid:", StringComparison.Ordinal) && !line.StartsWith("  userData:", StringComparison.Ordinal) &&
@@ -404,8 +326,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
 
-        // A copy with a 16-bit index buffer, or null when the mesh already has one, an index does not fit, or the
-        // copy's triangles differ in any way from the original's.
+        // A copy with a 16-bit index buffer; null when the mesh already has one, an index does not fit, or the copy's triangles differ from the
+        // original's.
         internal static Mesh Compact(Mesh mesh)
         {
             if (!mesh || !mesh.isReadable || mesh.indexFormat != IndexFormat.UInt32) return null;
@@ -423,15 +345,15 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 }
                 submeshes = Enumerable.Range(0, data.subMeshCount).Select(data.GetSubMesh).ToArray();
             }
-            var copy = UnityEngine.Object.Instantiate(mesh);
-            copy.name = mesh.name;
             const MeshUpdateFlags keep = MeshUpdateFlags.DontValidateIndices | MeshUpdateFlags.DontResetBoneBounds |
                 MeshUpdateFlags.DontNotifyMeshUsers | MeshUpdateFlags.DontRecalculateBounds;
-            copy.SetIndexBufferParams(indices.Length, IndexFormat.UInt16);
-            copy.SetIndexBufferData(indices, 0, 0, indices.Length, keep);
-            copy.subMeshCount = submeshes.Length;
-            for (int i = 0; i < submeshes.Length; i++) copy.SetSubMesh(i, submeshes[i], keep);
-            copy.bounds = mesh.bounds;
+            var copy = MeshCopy.Edited(mesh, edited =>
+            {
+                edited.SetIndexBufferParams(indices.Length, IndexFormat.UInt16);
+                edited.SetIndexBufferData(indices, 0, 0, indices.Length, keep);
+                edited.subMeshCount = submeshes.Length;
+                for (int i = 0; i < submeshes.Length; i++) edited.SetSubMesh(i, submeshes[i], keep);
+            });
             bool same = copy.indexFormat == IndexFormat.UInt16 && copy.subMeshCount == mesh.subMeshCount && copy.bounds == mesh.bounds;
             for (int i = 0; same && i < submeshes.Length; i++)
             {

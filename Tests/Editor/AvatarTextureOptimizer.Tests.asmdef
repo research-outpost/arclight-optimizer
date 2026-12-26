@@ -1,0 +1,15 @@
+{
+  "name": "AvatarTextureOptimizer.Tests",
+  "rootNamespace": "ResearchOutpost.AvatarTextureOptimizer.Tests",
+  "references": [
+    "AvatarTextureOptimizer.Runtime", "AvatarTextureOptimizer.Editor", "AvatarTextureOptimizer.Editor.VRChat", "nadena.dev.ndmf", "nadena.dev.ndmf.runtime",
+    "Unity.Burst", "Unity.Collections", "Unity.Mathematics", "UnityEngine.TestRunner", "UnityEditor.TestRunner"
+  ],
+  "includePlatforms": ["Editor"],
+  "allowUnsafeCode": true,
+  "overrideReferences": true,
+  "precompiledReferences": ["nunit.framework.dll", "VRCSDKBase.dll", "VRCSDKBase-Editor.dll", "VRCSDK3A.dll", "VRC.Dynamics.dll", "VRC.SDK3.Dynamics.PhysBone.dll", "VRC.SDK3.Dynamics.Contact.dll", "VRC.SDK3.Dynamics.Constraint.dll"],
+  "autoReferenced": false,
+  "defineConstraints": ["UNITY_INCLUDE_TESTS", "ARCLIGHT_VRCHAT_AVATARS"],
+  "versionDefines": [{ "name": "com.vrchat.avatars", "expression": "(0.0.0,999.9.9)", "define": "ARCLIGHT_VRCHAT_AVATARS" }]
+}

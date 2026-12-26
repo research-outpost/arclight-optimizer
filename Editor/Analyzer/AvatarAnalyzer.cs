@@ -15,33 +15,42 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
 {
     internal enum Severity { Broken, WorthChecking, TidyUp }
 
-    // One problem, written for the avatar's owner: what is wrong, why it matters, and how to fix it by hand.
+    // One problem in words for the avatar's owner: what is wrong, why it matters, how to fix it by hand.
     internal sealed class Finding
     {
         public Severity Severity;
         public string Title, Detail, Fix;
         public Object Target;
-        // Same problem, same place: compares the avatar as authored with the built one.
+        // Same problem, same place: matches the avatar as authored with the built one.
         public string Key;
-        // Null when found in every version checked; else says it is only in the uploaded version.
+        // Null: found in every version checked. Else says it is only in the uploaded version.
         public string Where;
-        // What a one-click fix needs (see Fixes), or null when it has none.
+        // What a one-click fix needs (see Fixes); null: no such fix.
         public object Data;
-        // The playable layer it is in (FX, Gesture...), or null.
+        // Playable layer it is in (FX, Gesture...), or null.
         public string Playable;
-        // Everything the card lists, untruncated (Detail shows the first few): what Ignore remembers. Null when Detail lists it all.
+        // Everything the card lists, untruncated: what Ignore remembers. Null: Detail lists it all.
         public string Identity;
     }
 
-    // Arclight Analyzer: reads a VRChat avatar and reports setup mistakes. It never changes the avatar. The VRChat SDK is not
-    // referenced, so its components and assets are read through serialized fields.
+    // Reports setup mistakes, never changes the avatar. No VRChat SDK reference: its components and assets are read through serialized fields.
     internal static partial class AvatarAnalyzer
     {
         // VRCAvatarDescriptor.AnimLayerType values (1 is an unused old value).
         private static readonly string[] LayerNames = { "Base", "Layer 1", "Additive", "Gesture", "Action", "FX", "Sitting", "TPose", "IKPose" };
 
-        internal sealed class Playable { public string Name; public AnimatorController Controller; }
-        internal sealed class ExpressionParameter { public string Name; public AnimatorControllerParameterType Type; public bool Synced, Saved; public float Default; }
+        // Runtime: what the descriptor names. Controller: that, or the one under its Animator Override Controllers.
+        internal sealed class Playable { public string Name; public AnimatorController Controller; public RuntimeAnimatorController Runtime; }
+        // Bits: cost when synced. Signed: can hold values below 0.
+        internal sealed class ExpressionParameter
+        {
+            public string Name; public AnimatorControllerParameterType Type; public bool Synced, Saved, Signed; public float Default; public int Bits;
+            public float Min => !Signed ? 0 : Type == AnimatorControllerParameterType.Int ? -(1 << Bits - 1) : -1;
+            public float Max => Type != AnimatorControllerParameterType.Int ? 1 : (1 << (Signed ? Bits - 1 : Bits)) - 1;
+            public bool OwnRange => Type == AnimatorControllerParameterType.Int ? Signed || Bits != 8 : !Signed;
+            public bool Holds(float value) => value >= Min && value <= Max && (Type != AnimatorControllerParameterType.Int || value == Mathf.Round(value));
+        }
+        // Value: what pressing the control sets; for a puppet's own parameter the lowest value it can reach.
         internal sealed class MenuControl { public string Path; public string Parameter; public Object Menu; public string Type; public float Value; }
 
         internal sealed class Avatar
@@ -51,21 +60,18 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             public readonly List<Playable> Playables = new List<Playable>();
             public Object ExpressionAsset, MenuAsset;
             public readonly List<ExpressionParameter> Expressions = new List<ExpressionParameter>();
+            public int SyncedBits; // As the SDK counts them, nameless entries included.
             public readonly List<MenuControl> Controls = new List<MenuControl>();
-            // Menu structure problems: (kind, where, menu asset).
             public readonly List<(string Kind, string Path, Object Menu)> MenuIssues = new List<(string, string, Object)>();
         }
 
-        internal static Component DescriptorOf(GameObject root) =>
-            root ? root.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().Name == "VRCAvatarDescriptor") : null;
-
         internal static Avatar Read(GameObject root)
         {
-            var avatar = new Avatar { Root = root, Descriptor = DescriptorOf(root) };
+            var avatar = new Avatar { Root = root, Descriptor = Editor.Descriptor.Of(root) };
             if (!avatar.Descriptor) return avatar;
             using (var serialized = new SerializedObject(avatar.Descriptor))
             {
-                // Without "Customize" VRChat uses its own controllers for every layer.
+                // Without "Customize" VRChat uses its own controllers everywhere.
                 bool custom = serialized.FindProperty("customizeAnimationLayers")?.boolValue ?? true;
                 foreach (string list in custom ? new[] { "baseAnimationLayers", "specialAnimationLayers" } : new string[0])
                 {
@@ -73,13 +79,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     for (int i = 0; layers != null && i < layers.arraySize; i++)
                     {
                         var layer = layers.GetArrayElementAtIndex(i);
-                        if (layer.FindPropertyRelative("isDefault")?.boolValue == true) continue; // VRChat's own controller.
-                        if (!(layer.FindPropertyRelative("animatorController")?.objectReferenceValue is AnimatorController controller)) continue;
                         int type = layer.FindPropertyRelative("type")?.intValue ?? -1;
-                        avatar.Playables.Add(new Playable { Name = type >= 0 && type < LayerNames.Length ? LayerNames[type] : "Layer " + type, Controller = controller });
+                        string name = type >= 0 && type < LayerNames.Length ? LayerNames[type] : "Layer " + type;
+                        avatar.Playables.RemoveAll(p => p.Name == name); // VRChat uses only the last entry of each type.
+                        if (layer.FindPropertyRelative("isDefault")?.boolValue == true) continue; // VRChat's own controller.
+                        var runtime = layer.FindPropertyRelative("animatorController")?.objectReferenceValue as RuntimeAnimatorController;
+                        var controller = Base(runtime);
+                        if (controller) avatar.Playables.Add(new Playable { Name = name, Controller = controller, Runtime = runtime });
                     }
                 }
-                // Without "Customize" under Expressions VRChat uses its default menu and parameters.
+                // Without "Customize" under Expressions VRChat uses its defaults.
                 if (serialized.FindProperty("customExpressions")?.boolValue ?? true)
                 {
                     avatar.ExpressionAsset = serialized.FindProperty("expressionParameters")?.objectReferenceValue;
@@ -94,11 +103,15 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     {
                         var entry = array.GetArrayElementAtIndex(i);
                         string name = entry.FindPropertyRelative("name")?.stringValue;
-                        if (string.IsNullOrEmpty(name)) continue;
                         int valueType = entry.FindPropertyRelative("valueType")?.intValue ?? 1;
+                        // SDK 3.11: Int and Float take 2 to 8 bits and can flip signedness (default: Float signed, Int not).
+                        int bits = valueType == 2 ? 1 : Mathf.Clamp(entry.FindPropertyRelative("bitWidth")?.intValue ?? 8, 2, 8);
+                        bool synced = entry.FindPropertyRelative("networkSynced")?.boolValue ?? true, flipped = entry.FindPropertyRelative("flippedRepresentation")?.boolValue ?? false;
+                        if (synced) avatar.SyncedBits += bits;
+                        if (string.IsNullOrEmpty(name)) continue;
                         avatar.Expressions.Add(new ExpressionParameter
                         {
-                            Name = name, Synced = entry.FindPropertyRelative("networkSynced")?.boolValue ?? true, Default = entry.FindPropertyRelative("defaultValue")?.floatValue ?? 0, Saved = entry.FindPropertyRelative("saved")?.boolValue ?? false,
+                            Name = name, Synced = synced, Bits = bits, Signed = valueType != 2 && flipped == (valueType == 0), Default = entry.FindPropertyRelative("defaultValue")?.floatValue ?? 0, Saved = entry.FindPropertyRelative("saved")?.boolValue ?? false,
                             Type = valueType == 0 ? AnimatorControllerParameterType.Int : valueType == 2 ? AnimatorControllerParameterType.Bool : AnimatorControllerParameterType.Float
                         });
                     }
@@ -107,7 +120,23 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             return avatar;
         }
 
-        // A control's name without rich-text tags or line breaks, shortened for a path.
+        // The controller whose layers and states play; an Animator Override Controller only swaps its clips.
+        private static AnimatorController Base(RuntimeAnimatorController runtime)
+        {
+            while (runtime is AnimatorOverrideController over) runtime = over.runtimeAnimatorController;
+            return runtime as AnimatorController;
+        }
+
+        // The clip that plays where the controller names this one.
+        private static AnimationClip Played(RuntimeAnimatorController runtime, AnimationClip clip)
+        {
+            if (!(runtime is AnimatorOverrideController over)) return clip;
+            clip = Played(over.runtimeAnimatorController, clip);
+            var swapped = over[clip];
+            return swapped ? swapped : clip;
+        }
+
+        // Without rich-text tags or line breaks, shortened for a path.
         private static string Plain(string name)
         {
             string plain = System.Text.RegularExpressions.Regex.Replace(name ?? "", "<[^>]*>", "").Replace('\n', ' ').Trim();
@@ -115,10 +144,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             return plain.Length > 40 ? plain.Substring(0, 40) + "..." : plain;
         }
 
-        // VRChat shows at most this many controls on one menu page.
+        // VRChat's maximum of controls per menu page.
         private const int MenuLimit = 8;
 
-        // ancestors: the menus open above this one (a submenu naming one of them loops); seen: menus already read once.
+        // ancestors: menus open above this one (naming one is a loop). seen: menus already read.
         private static void ReadMenu(Avatar avatar, Object menu, string path, HashSet<Object> seen, List<Object> ancestors)
         {
             if (!seen.Add(menu)) return;
@@ -140,13 +169,13 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     if (!string.IsNullOrEmpty(parameter)) avatar.Controls.Add(new MenuControl { Path = here, Parameter = parameter, Menu = menu, Type = type, Value = control.FindPropertyRelative("value")?.floatValue ?? 1 });
                     var subs = control.FindPropertyRelative("subParameters");
                     bool anySub = false;
-                    // Only puppets use sub-parameters; a Toggle or Button keeps stale ones from before its type was changed.
+                    // Only puppets use sub-parameters; a Toggle or Button can keep stale ones from before a type change.
                     for (int j = 0; subs != null && type.Contains("Puppet") && j < subs.arraySize; j++)
                     {
                         string sub = subs.GetArrayElementAtIndex(j).FindPropertyRelative("name")?.stringValue;
                         if (string.IsNullOrEmpty(sub)) continue;
                         anySub = true;
-                        avatar.Controls.Add(new MenuControl { Path = here, Parameter = sub, Menu = menu, Type = "Sub" });
+                        avatar.Controls.Add(new MenuControl { Path = here, Parameter = sub, Menu = menu, Type = "Sub", Value = type == "TwoAxisPuppet" ? -1 : 0 });
                     }
                     var subMenu = control.FindPropertyRelative("subMenu")?.objectReferenceValue;
                     if (type == "SubMenu")
@@ -155,38 +184,37 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                         else if (ancestors.Contains(subMenu)) avatar.MenuIssues.Add(("loop", here, menu));
                         else ReadMenu(avatar, subMenu, here, seen, ancestors);
                     }
-                    // A Button or Toggle without a parameter is often a text label (GoGo Loco, SPS and VRCFT menus use them); puppets need one.
+                    // A Button or Toggle without a parameter is often a label (GoGo Loco, SPS, VRCFT); puppets need one.
                     else if (type.Length > 0 && type != "Button" && type != "Toggle" && !anySub) avatar.MenuIssues.Add(("nothing", here, menu));
                 }
             }
             ancestors.RemoveAt(ancestors.Count - 1);
         }
 
-        // The avatar as authored and, with includeBuild, as uploaded: a copy goes through the same build steps an upload runs (Modular
-        // Avatar, VRCFury, NDMF plugins, d4rk...) in a hidden scene, is checked, and is deleted. Things that break (missing parameters,
-        // dead menu controls) are taken from the uploaded version, so what a tool adds at upload counts, a problem the build fixes is
-        // not shown, and one only the build causes says so. Types and unused entries are judged on the avatar as authored only: build
-        // tools retype and trim parameters on purpose.
-        // syncedBits: synced expression parameter bits of the uploaded version (as authored when it is not checked).
+        // Checks the avatar as authored and, with includeBuild, a hidden copy put through the upload's build steps (Modular Avatar, VRCFury, NDMF
+        // plugins, d4rk...). Breakage (missing parameters, dead menu controls) is judged on the uploaded version: what a tool adds counts, what the
+        // build fixes is not shown, what only the build causes says so. Types and unused entries are judged as authored only: build tools retype and
+        // trim parameters on purpose.
+        // syncedBits: of the uploaded version (as authored when that is not checked).
         internal static List<Finding> Run(GameObject root, bool includeBuild, out string buildError, out int syncedBits)
         {
             buildError = null;
-            syncedBits = SyncedBits(Read(root));
+            syncedBits = Read(root).SyncedBits;
             if (!includeBuild) return Group(Check(root));
-            (List<Finding> Findings, HashSet<string> Names, int Bits, List<Finding> Notes) built;
+            (List<Finding> Findings, HashSet<string> Names, int Bits, List<Finding> Notes, HashSet<string> StillWrong) built;
             try { built = CheckBuilt(root); }
             catch (Exception e) { buildError = e.GetBaseException().Message; return Group(Check(root)); }
             syncedBits = built.Bits;
-            var merged = Merge(Check(root, laterNames: built.Names), built.Findings, Read(root));
-            // What Arclight's own passes said during that build; they point at the avatar as authored.
+            var merged = Merge(Check(root, laterNames: built.Names), built.Findings, Read(root), built.StillWrong);
+            // From Arclight's own passes in that build; they point at the avatar as authored.
             foreach (var note in built.Notes) { note.Target = root; merged.Add(note); }
             return Group(merged);
         }
 
         // Advice from Arclight's own build passes (AnalyzerBuildNotes), read right after the hidden build.
-        //  - VRCFury had not built the avatar when Arclight ran, so Arclight only removed exact duplicates: the upload is far
-        //    less optimized than it could be, and the build only says so in a warning that is easy to miss.
-        //  - Skinned meshes that stayed separate renderers, with the reason for each group: often one setting away from merging.
+        // - VRCFury had not built the avatar when Arclight ran, so only exact duplicates were removed: far less optimized than possible, and the
+        //   build only gives an easily missed warning.
+        // - Skinned meshes that stayed separate renderers, with the reason per group: often one setting away from merging.
         internal static List<Finding> BuildNotes(bool vrcfuryStoodDown, Dictionary<string, List<string>> skinnedWhyNot)
         {
             var notes = new List<Finding>();
@@ -205,8 +233,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 notes.Add(new Finding
                 {
                     Severity = Severity.TidyUp, Key = "whynot|skinned",
-                    Title = N(reasons.SelectMany(p => p.Value).Distinct().Count(), "skinned mesh") + " couldn't be merged with another",
-                    Detail = "Each skinned mesh is drawn on its own. Arclight merges those that are provably drawn the same way; these stayed separate:\n" +
+                    Title = N(reasons.SelectMany(p => p.Value).Distinct().Count(), "skinned mesh") + " couldn't be merged by Arclight",
+                    Detail = "Each skinned mesh is drawn on its own. Arclight merges those that are provably drawn the same way and left these alone (another optimizer may still have joined some):\n" +
                         string.Join("\n", reasons.Take(8).Select(p => "• " + p.Key + ": " + string.Join(", ", p.Value.Distinct().Take(6)) + (p.Value.Distinct().Count() > 6 ? ", ..." : ""))) +
                         (reasons.Count > 8 ? "\n• and " + (reasons.Count - 8) + " more reasons" : ""),
                     Fix = "Where a reason names a setting (lighting point, renderer settings, mesh data), making it the same as on the other meshes lets them merge. Leave the rest as they are.",
@@ -216,22 +244,28 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             return notes;
         }
 
-        // The findings to show from the authored and the uploaded version (see Run).
-        internal static List<Finding> Merge(List<Finding> authored, List<Finding> builtFindings, Avatar source)
+        internal static List<Finding> Merge(List<Finding> authored, List<Finding> builtFindings, Avatar source, HashSet<string> stillWrong)
         {
             bool Breaks(Finding f) => Breakage(f);
-            // Animation targets and driver targets count only when missing in both: before the build, Modular Avatar may not have
-            // added them yet; after it, optimizers can leave curves to objects they removed.
-            bool InBoth(Finding f) => f.Key.StartsWith("path|", StringComparison.Ordinal) || f.Key.StartsWith("driver|", StringComparison.Ordinal) ||
-                f.Key.StartsWith("playdead|", StringComparison.Ordinal); // A Play Audio source path, like an animation path, can be fixed by the build.
+            // These count only when the build tools left them wrong (StillWrong): before the build, Modular Avatar may not have added an object yet
+            // or VRCFury evened out Write Defaults.
+            bool InBoth(Finding f) => new[] { "path|", "driver|", "playdead|", "wd|", "emptywd|" }.Any(p => f.Key.StartsWith(p, StringComparison.Ordinal));
             var authoredKeys = new HashSet<string>(authored.Select(f => f.Key));
-            var builtKeys = new HashSet<string>(builtFindings.Select(f => f.Key));
-            var result = authored.Where(f => !Breaks(f) && (!InBoth(f) || builtKeys.Contains(f.Key))).ToList();
-            // The uploaded version's own finding, so its list of names is what the upload really lacks (keys group several names).
+            var result = authored.Where(f => !Breaks(f) && (!InBoth(f) || stillWrong.Contains(f.Key))).ToList();
+            // The uploaded version's own finding: its names are what the upload really lacks (keys group several names).
             foreach (var finding in builtFindings.Where(f => !InBoth(f)))
             {
                 finding.Where = authoredKeys.Contains(finding.Key) ? null : "Only in the uploaded version: a tool that runs at upload causes this";
-                // The built copy is deleted; point at the authored asset it came from.
+                // The button writes to the avatar's own controller, so it gets only names that one lacks. The others belong to a controller a tool
+                // merges in, possibly renamed.
+                if (finding.Data is Fixes.Parameters missing)
+                {
+                    var own = authored.FirstOrDefault(f => f.Key == finding.Key)?.Data as Fixes.Parameters;
+                    int brought = missing.Names.RemoveAll(n => own == null || own.Names.All(o => o.Name != n.Name));
+                    if (brought > 0) finding.Fix += " " + (missing.Names.Count == 0 ? "All" : brought.ToString()) + " of these belong to a controller a tool adds at upload (an outfit's, for example): add them there instead.";
+                    if (missing.Names.Count == 0) finding.Data = null;
+                }
+                // The built copy is deleted: point at the authored asset it came from.
                 finding.Target = finding.Playable != null ? source.Playables.FirstOrDefault(p => p.Name == finding.Playable)?.Controller
                     : new[] { "face|", "readonly|", "contacts|", "limit|", "planeglobal|" }.Any(p => finding.Key.StartsWith(p, StringComparison.Ordinal)) ? source.Descriptor
                     : finding.Key.StartsWith("menu", StringComparison.Ordinal) || finding.Key.StartsWith("puppet|", StringComparison.Ordinal) ? source.MenuAsset : source.ExpressionAsset;
@@ -240,22 +274,56 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             return result;
         }
 
-        // Problems judged on the uploaded version: tools that run at upload often fix them (Modular Avatar, VRCFury).
+        // Keys of the problems above that an avatar still has. Ask after Modular Avatar and VRCFury, before any optimizer: optimizers delete curves
+        // and driver entries that reach nothing, which hides the mistake without mending it.
+        internal static HashSet<string> StillWrong(GameObject root)
+        {
+            var findings = new List<Finding>();
+            var avatar = Read(root);
+            if (avatar.Descriptor)
+            {
+                foreach (var playable in avatar.Playables) { AnimationTargets(avatar, playable, findings); WriteDefaults(playable, findings); DeadStates(playable, findings, built: true); }
+                DriverTargets(avatar, findings);
+                Behaviourals(avatar, findings);
+            }
+            return new HashSet<string>(findings.Select(f => f.Key));
+        }
+
+        // Judged on the uploaded version: upload tools often fix them (Modular Avatar, VRCFury).
         internal static bool Breakage(Finding f) => new[] { "missing|", "menu|", "menus|", "menuvalue", "budget", "puppet|", "ft|", "control|",
             "condtype|", "face|", "readonly|", "contacts|", "playaudio|", "driveradd|", "layer0|", "limit|", "planeglobal|" }.Any(p => f.Key.StartsWith(p, StringComparison.Ordinal));
 
-        // True while CheckBuilt runs the upload steps, so the upload report (UploadReport) stays quiet for that copy.
+        // True while CheckBuilt runs the upload steps: silences the upload report (UploadReport) for that copy.
         internal static bool Building { get; private set; }
 
-        private static (List<Finding>, HashSet<string>, int, List<Finding>) CheckBuilt(GameObject root) => WithBuilt(root, null, clone =>
+        private static (List<Finding>, HashSet<string>, int, List<Finding>, HashSet<string>) CheckBuilt(GameObject root) => WithBuilt(root, null, clone =>
         {
             var avatar = Read(clone);
-            return (Check(clone, built: true), new HashSet<string>(avatar.Playables.SelectMany(p => p.Controller.parameters.Select(q => q.name)), StringComparer.Ordinal), SyncedBits(avatar),
-                BuildNotes(AnalyzerBuildNotes.VrcfuryStoodDown, AnalyzerBuildNotes.SkinnedWhyNot));
+            return (Check(clone, built: true), new HashSet<string>(avatar.Playables.SelectMany(p => p.Controller.parameters.Select(q => q.name)), StringComparer.Ordinal), avatar.SyncedBits,
+                BuildNotes(AnalyzerBuildNotes.VrcfuryStoodDown, StillApart(clone, AnalyzerBuildNotes.SkinnedWhyNot)), AnalyzerBuildNotes.StillWrong ?? StillWrong(clone));
         });
 
-        // Runs the upload's build steps on a hidden copy of the avatar, hands the result to use, and deletes it with everything the
-        // steps saved. prepare: changes the copy before the steps run.
+        // A crashed build leaves its folder behind. Builds end before the editor does anything else, so a folder found after a script load is a
+        // leftover.
+        [InitializeOnLoadMethod]
+        private static void Tidy() => EditorApplication.delayCall += () => { if (!EditorApplication.isPlayingOrWillChangePlaymode && !Building) DeleteLeftovers(); };
+
+        internal static void DeleteLeftovers()
+        {
+            foreach (string folder in AssetDatabase.GetSubFolders("Assets").Where(f => System.Text.RegularExpressions.Regex.IsMatch(f, "^Assets/__Arclight(Analyzer|KeptTextureSummary)_[0-9a-f]{32}$")))
+                AssetDatabase.DeleteAsset(folder);
+        }
+
+        // Another optimizer can merge what Arclight left apart: only meshes still on the finished avatar count.
+        internal static Dictionary<string, List<string>> StillApart(GameObject built, Dictionary<string, List<string>> whyNot)
+        {
+            var names = new HashSet<string>(built.GetComponentsInChildren<SkinnedMeshRenderer>(true).Select(r => r.name));
+            // A reason's subject can follow the name.
+            return whyNot?.ToDictionary(p => p.Key, p => p.Value.Where(w => names.Contains(w) || names.Any(n => w.StartsWith(n + ": ", StringComparison.Ordinal))).ToList()).Where(p => p.Value.Count > 0).ToDictionary(p => p.Key, p => p.Value);
+        }
+
+        // Runs the upload's build steps on a hidden copy, hands it to use, then deletes it and everything the steps saved. prepare: changes the copy
+        // first.
         internal static T WithBuilt<T>(GameObject root, Action<GameObject> prepare, Func<GameObject, T> use)
         {
             string temporary = "Assets/__ArclightAnalyzer_" + Guid.NewGuid().ToString("N");
@@ -263,19 +331,21 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             var scene = EditorSceneManager.NewPreviewScene();
             var clone = Object.Instantiate(root);
             clone.name = root.name;
+            var sdk = AppDomain.CurrentDomain.GetAssemblies()
+                .Select(a => a.GetType("VRC.SDKBase.Editor.BuildPipeline.VRCBuildPipelineCallbacks")).FirstOrDefault(t => t != null);
             try
             {
                 SceneManager.MoveGameObjectToScene(clone, scene);
+                clone.SetActive(true); // Only an active avatar can be uploaded, and build steps skip inactive objects.
                 prepare?.Invoke(clone);
                 Building = true;
                 AnalyzerBuildNotes.Reset(); // A build without Arclight's passes must not show an earlier build's notes.
-                // The SDK's own entry point runs every upload hook in order; without it (no SDK found), NDMF alone.
-                var sdk = AppDomain.CurrentDomain.GetAssemblies()
-                    .Select(a => a.GetType("VRC.SDKBase.Editor.BuildPipeline.VRCBuildPipelineCallbacks")).FirstOrDefault(t => t != null)
-                    ?.GetMethod("OnPreprocessAvatar", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(GameObject) }, null);
+                // The SDK's entry point runs every upload hook in order; no SDK: NDMF alone.
+                var build = sdk?.GetMethod("OnPreprocessAvatar", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(GameObject) }, null);
+                using (HiddenBuildHooks.LeaveOut())
                 using (new OverrideTemporaryDirectoryScope(temporary))
                 {
-                    if (sdk != null) { if (sdk.Invoke(null, new object[] { clone }) is bool ok && !ok) throw new InvalidOperationException("A build step stopped the build. The console says which."); }
+                    if (build != null) { if (build.Invoke(null, new object[] { clone }) is bool ok && !ok) throw new InvalidOperationException("A build step stopped the build. The console says which."); }
                     else AvatarProcessor.ProcessAvatar(clone);
                 }
                 Building = false;
@@ -286,13 +356,15 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 Building = false;
                 if (clone) Object.DestroyImmediate(clone);
                 EditorSceneManager.ClosePreviewScene(scene);
+                // Upload cleanup: tools restore what they changed and delete their temporary files.
+                using (new OverrideTemporaryDirectoryScope(temporary)) sdk?.GetMethod("OnPostprocessAvatar", Type.EmptyTypes)?.Invoke(null, null);
                 AssetDatabase.DeleteAsset(temporary);
             }
         }
 
-        // Every finding for one version of the avatar.
-        // built: the uploaded version, where only what breaks is checked. laterNames: animator parameters the uploaded version has.
-        internal static List<Finding> Check(GameObject root, bool built = false, ICollection<string> laterNames = null)
+        // built: the uploaded version, only breakage is checked. laterNames: animator parameters the uploaded version has. images: decode large
+        // textures for the empty-texture card, the one slow check.
+        internal static List<Finding> Check(GameObject root, bool built = false, ICollection<string> laterNames = null, bool images = true)
         {
             var findings = new List<Finding>();
             var avatar = Read(root);
@@ -307,28 +379,26 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             if (avatar.Playables.Count > 0) LayerControls(avatar, findings);
             SetupChecks(avatar, findings);
             MenuStructure(avatar, findings);
-            if (!built) { StartStates(avatar, findings); Components(avatar, findings, laterNames); MaterialChecks(avatar, findings); CapChecks(avatar, findings); EmptyTextureChecks(avatar, findings); RootController(avatar, findings); }
+            if (!built) { StartStates(avatar, findings); Components(avatar, findings, laterNames); MaterialChecks(avatar, findings); CapChecks(avatar, findings); if (images) EmptyTextureChecks(avatar, findings); RootController(avatar, findings); }
             ExpressionsAndMenu(avatar, findings, built, laterNames);
             return findings;
         }
 
-        // Animation that never reaches the game: VRChat plays only the descriptor's playable layers and replaces whatever
-        // controller sits on the avatar root's Animator. A controller there with states in it, which no playable layer names,
-        // works in the editor's preview and is silently dropped at upload. Judged as authored, by the controller object itself
-        // (the build copies controllers, so identity means nothing there). Silent while a Modular Avatar or VRCFury component
-        // is anywhere on the avatar: those tools can merge a controller into the playable layers at upload. Advice only.
+        // VRChat plays only the descriptor's playable layers and replaces the controller on the root's Animator: one there with states that no
+        // playable layer names works in the editor and is silently dropped at upload. Judged as authored, by controller object (the build copies
+        // controllers, so identity means nothing there). Silent with any Modular Avatar or VRCFury component on the avatar: those can merge a
+        // controller in at upload. Advice only.
         private static void RootController(Avatar avatar, List<Finding> findings)
         {
             var animator = avatar.Root.GetComponent<Animator>();
             var runtime = animator ? animator.runtimeAnimatorController : null;
-            var controller = runtime as AnimatorController ?? (runtime as AnimatorOverrideController)?.runtimeAnimatorController as AnimatorController;
+            var controller = Base(runtime);
             if (!controller || avatar.Playables.Any(p => p.Controller == controller)) return;
             var layers = controller.layers.Where(l => ControllerWalk.States(l.stateMachine).Any()).Select(l => l.name).ToList();
             if (layers.Count == 0) return;
-            if (avatar.Root.GetComponentsInChildren<Component>(true).Any(c => c && (c.GetType().Name.Contains("VRCFury") ||
-                    (c.GetType().Namespace ?? "").StartsWith("VF.", StringComparison.Ordinal) ||
+            if (avatar.Root.GetComponentsInChildren<Component>(true).Any(c => c && (RivalState.WiresAtUpload(c.GetType()) ||
                     (c.GetType().Namespace ?? "").StartsWith("nadena.dev.modular_avatar", StringComparison.Ordinal)))) return;
-            // With no playable layer of its own, the avatar's whole animation setup is this controller.
+            // No playable layer of its own: this controller is the whole animation setup.
             bool nothingElse = avatar.Playables.Count == 0;
             findings.Add(new Finding
             {
@@ -344,12 +414,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             });
         }
 
-        // Check 1: parameters a controller reads but does not declare. Unity then reads nothing it can rely on.
+        // Check 1: parameters read but not declared. Unity then reads nothing it can rely on.
         private static void MissingParameters(Avatar avatar, Playable playable, List<Finding> findings)
         {
             var controller = playable.Controller;
             var declared = new HashSet<string>(controller.parameters.Select(p => p.name), StringComparer.Ordinal);
-            // Name to (how it is read, the type the read implies, where).
+            // By name; Type: what the read implies.
             var reads = new Dictionary<string, (string How, AnimatorControllerParameterType Type, List<string> Where)>(StringComparer.Ordinal);
             void Read(string name, string how, AnimatorControllerParameterType type, string where)
             {
@@ -358,6 +428,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 else if (Rank(how) < Rank(entry.How)) reads[name] = entry = (how, type, entry.Where);
                 if (!entry.Where.Contains(where)) entry.Where.Add(where);
             }
+            var tested = new Dictionary<string, HashSet<AnimatorConditionMode>>(StringComparer.Ordinal); // How conditions test each name.
             void Motion(Motion motion, string where, HashSet<Motion> seen)
             {
                 if (!(motion is BlendTree tree) || !seen.Add(tree)) return;
@@ -374,7 +445,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             {
                 foreach (var transition in transitions.Where(t => t))
                     foreach (var condition in transition.conditions)
-                        Read(condition.parameter, "condition", ConditionType(condition.mode), where);
+                    {
+                        Read(condition.parameter, "condition", AnimatorControllerParameterType.Float, where);
+                        tested.At(condition.parameter ?? "").Add(condition.mode);
+                    }
             }
             var motions = new HashSet<Motion>();
             for (int index = 0; index < controller.layers.Length; index++)
@@ -386,7 +460,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     string where = layer.name;
                     var motion = layer.syncedLayerIndex >= 0 ? layer.GetOverrideMotion(state) : state.motion;
                     Motion(motion, where, motions);
-                    if (layer.syncedLayerIndex >= 0) continue; // A synced layer shares the source layer's transitions and parameters.
+                    if (layer.syncedLayerIndex >= 0) continue; // Shares the source layer's transitions and parameters.
                     Transitions(state.transitions, where);
                     if (state.speedParameterActive) Read(state.speedParameter, "state", AnimatorControllerParameterType.Float, where);
                     if (state.timeParameterActive) Read(state.timeParameter, "state", AnimatorControllerParameterType.Float, where);
@@ -402,12 +476,18 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 }
             }
 
-            // One card per controller, a line per way of reading, so a template missing many parameters stays short.
+            // One card per controller, one line per way of reading: stays short when many are missing.
             var expressionNames = new HashSet<string>(avatar.Expressions.Select(e => e.Name), StringComparer.Ordinal);
-            // The type to add. Blend tree weights and inputs and state speed/time read a Float only, whatever the Expression Parameter is
-            // (VRChat converts it); a condition takes the Expression Parameter's type when there is one, else what the read implies.
-            AnimatorControllerParameterType TypeOf(string name, AnimatorControllerParameterType implied) =>
-                reads[name].How != "condition" ? implied : avatar.Expressions.FirstOrDefault(e => e.Name == name)?.Type ?? implied;
+            // Blend tree weights and inputs and state speed/time read only a Float, whatever the Expression Parameter is (VRChat converts it). A name
+            // only conditions read takes the Expression Parameter's type when every test works on it, else the type the tests need.
+            AnimatorControllerParameterType TypeOf(string name, AnimatorControllerParameterType implied)
+            {
+                if (reads[name].How != "condition") return implied;
+                var modes = tested[name];
+                var listed = avatar.Expressions.FirstOrDefault(e => e.Name == name);
+                if (listed != null && modes.All(m => Fits(listed.Type, m))) return listed.Type;
+                return new[] { AnimatorControllerParameterType.Bool, AnimatorControllerParameterType.Float }.Where(t => modes.All(m => Fits(t, m))).DefaultIfEmpty(AnimatorControllerParameterType.Int).First();
+            }
             if (reads.Count == 0) return;
             var all = reads.OrderBy(p => Rank(p.Value.How)).ThenBy(p => p.Key, StringComparer.Ordinal).ToList();
             var lines = new List<string>();
@@ -415,7 +495,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             {
                 var names = group.Select(p => p.Key).ToList();
                 bool one = names.Count == 1;
-                // The effect first, then the names, so the sentence reads the same for one name or many.
+                // Effect first, so the sentence reads the same for one name or many.
                 string effect = group.Key == "direct" ? (one ? "This one sets how strongly an animation plays, so that animation stays off" : "These set how strongly animations play, so those animations stay off")
                     : group.Key == "tree" ? (one ? "This one decides what a blend tree plays, so the tree behaves unpredictably" : "These decide what blend trees play, so those trees behave unpredictably")
                     : group.Key == "condition" ? (one ? "This one decides when a transition happens, so that transition never fires as it should" : "These decide when transitions happen, so those transitions never fire as they should")
@@ -442,42 +522,47 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             });
         }
 
-        // "1 layer" / "3 layers", with a verb that agrees: N(1, "layer", "never does", "never do").
+        // "1 layer" / "3 layers", with an agreeing verb: N(1, "layer", "never does", "never do").
         internal static string N(int n, string noun, string one = null, string many = null) =>
             n + " " + (n == 1 ? noun : noun.EndsWith("s") || noun.EndsWith("sh") || noun.EndsWith("ch") || noun.EndsWith("x") || noun.EndsWith("z") ? noun + "es" : noun + "s") + (one == null ? "" : " " + (n == 1 ? one : many));
 
-        // A transform path shortened to its last three parts, for lists.
         internal static string Short(string path)
         {
             var parts = path.Split('/');
             return parts.Length <= 3 ? path : "…/" + string.Join("/", parts.Skip(parts.Length - 3));
         }
 
-        // Up to n names, quoted, then "and N more".
         internal static string Join(IReadOnlyList<string> names, int n) =>
             string.Join(", ", names.Take(n).Select(x => "\"" + x + "\"")) + (names.Count > n ? " and " + (names.Count - n) + " more" : "");
 
         private static int Rank(string how) => how == "direct" ? 0 : how == "tree" ? 1 : how == "condition" ? 2 : 3;
 
-        private static AnimatorControllerParameterType ConditionType(AnimatorConditionMode mode) =>
-            mode == AnimatorConditionMode.If || mode == AnimatorConditionMode.IfNot ? AnimatorControllerParameterType.Bool
-            : mode == AnimatorConditionMode.Equals || mode == AnimatorConditionMode.NotEqual ? AnimatorControllerParameterType.Int
-            : AnimatorControllerParameterType.Float;
-
-        // Checks 2 and 3: expression parameters, the menu and the animators agreeing on names and types.
+        // Checks 2 and 3: expression parameters, menu and animators agree on names and types.
         private static void ExpressionsAndMenu(Avatar avatar, List<Finding> findings, bool built, ICollection<string> laterNames)
         {
             var animatorTypes = new Dictionary<string, List<(string Playable, AnimatorControllerParameterType Type)>>(StringComparer.Ordinal);
             foreach (var playable in avatar.Playables)
                 foreach (var p in playable.Controller.parameters)
                 {
-                    if (!animatorTypes.TryGetValue(p.name, out var list)) animatorTypes[p.name] = list = new List<(string, AnimatorControllerParameterType)>();
-                    list.Add((playable.Name, p.type));
+                    animatorTypes.At(p.name).Add((playable.Name, p.type));
                 }
             var expressionNames = new HashSet<string>(avatar.Expressions.Select(e => e.Name), StringComparer.Ordinal);
             var menuNames = new HashSet<string>(avatar.Controls.Select(c => c.Parameter), StringComparer.Ordinal);
 
-            foreach (var group in avatar.Controls.Where(c => !expressionNames.Contains(c.Parameter)).GroupBy(c => c.Parameter))
+            // A submenu still opens and a puppet still moves its own parameters when the one they set on opening is missing.
+            bool Opens(MenuControl c) => c.Type == "SubMenu" || c.Type.Contains("Puppet");
+            foreach (var group in avatar.Controls.Where(c => Opens(c) && !expressionNames.Contains(c.Parameter)).GroupBy(c => c.Parameter))
+                findings.Add(new Finding
+                {
+                    Severity = Severity.WorthChecking,
+                    Key = "menu|" + group.Key + "|open",
+                    Title = "A submenu or puppet sets \"" + group.Key + "\" when it opens, but that isn't an Expression Parameter",
+                    Detail = "The control itself still works; only this extra parameter isn't set. Control: " + string.Join("; ", group.Select(c => c.Path).Distinct().Take(5)) + ".",
+                    Fix = "If something should react to it opening, add \"" + group.Key + "\" to the avatar's Expression Parameters. Otherwise clear the control's Parameter, or ignore this.",
+                    Target = group.First().Menu,
+                    Identity = string.Join("\n", group.Select(c => c.Path).Distinct())
+                });
+            foreach (var group in avatar.Controls.Where(c => !Opens(c) && !expressionNames.Contains(c.Parameter)).GroupBy(c => c.Parameter))
                 findings.Add(new Finding
                 {
                     Severity = Severity.Broken,
@@ -491,24 +576,26 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     Identity = string.Join("\n", group.Select(c => c.Path).Distinct())
                 });
 
-            var types = avatar.Expressions.GroupBy(e => e.Name).ToDictionary(g => g.Key, g => g.First().Type, StringComparer.Ordinal);
-            // Toggle and Button values the parameter can't hold (an Int toggle at 0 is fine: swap menus use it to pick option 0):
-            // an Int that isn't a whole number from 0 to 255, or a Float outside -1 to 1.
-            var badValues = avatar.Controls.Where(c => (c.Type == "Toggle" || c.Type == "Button") && types.TryGetValue(c.Parameter, out var t) &&
-                (t == AnimatorControllerParameterType.Int && (c.Value < 0 || c.Value > 255 || c.Value != Mathf.Round(c.Value)) ||
-                 t == AnimatorControllerParameterType.Float && (c.Value < -1 || c.Value > 1))).ToList();
+            var listed = avatar.Expressions.GroupBy(e => e.Name).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+            var types = listed.ToDictionary(p => p.Key, p => p.Value.Type, StringComparer.Ordinal);
+            // Values the parameter can't hold: an Int that isn't a whole number from 0 to 255 or a Float outside -1 to 1, unless it has a range of
+            // its own. An Int toggle at 0 is fine: swap menus pick option 0 with it.
+            var badValues = avatar.Controls.Where(c => (c.Type == "Toggle" || c.Type == "Button") && listed.TryGetValue(c.Parameter, out var p) &&
+                p.Type != AnimatorControllerParameterType.Bool && !p.Holds(c.Value)).ToList();
+            bool ownRange = badValues.Any(c => listed[c.Parameter].OwnRange);
             if (badValues.Count > 0)
                 findings.Add(new Finding
                 {
                     Severity = Severity.Broken, Key = "menuvalue", Target = badValues[0].Menu,
                     Title = N(badValues.Count, "menu control", "sets", "set") + " a value its parameter can't use",
-                    Detail = "Ints hold whole numbers from 0 to 255 and Floats -1 to 1, so these controls can't set what they ask for:\n" +
-                        string.Join("\n", badValues.Take(8).Select(c => "• " + c.Path + " (\"" + c.Parameter + "\" = " + c.Value + ")")) + (badValues.Count > 8 ? "\n• and " + (badValues.Count - 8) + " more" : ""),
-                    Fix = "In the menu, keep each value in range: 0–255 for Int, -1 to 1 for Float.",
+                    Detail = "Ints hold whole numbers from 0 to 255 and Floats -1 to 1" + (ownRange ? " unless you set another size or sign" : "") + ", so these controls can't set what they ask for:\n" +
+                        string.Join("\n", badValues.Take(8).Select(c => "• " + c.Path + " (\"" + c.Parameter + "\" = " + c.Value +
+                            (listed[c.Parameter].OwnRange ? ", which holds " + listed[c.Parameter].Min + " to " + listed[c.Parameter].Max : "") + ")")) + (badValues.Count > 8 ? "\n• and " + (badValues.Count - 8) + " more" : ""),
+                    Fix = ownRange ? "In the menu, keep each value in its parameter's range." : "In the menu, keep each value in range: 0–255 for Int, -1 to 1 for Float.",
                     Identity = string.Join("\n", badValues.Select(c => c.Path + " " + c.Parameter + " " + c.Value))
                 });
 
-            // Radial and axis puppets only write Floats, so one on a Bool or Int parameter does nothing.
+            // Radial and axis puppets only write Floats: no effect on a Bool or Int.
             foreach (var group in avatar.Controls.Where(c => c.Type == "Sub" && types.TryGetValue(c.Parameter, out var t) && t != AnimatorControllerParameterType.Float).GroupBy(c => c.Parameter))
                 findings.Add(new Finding
                 {
@@ -521,18 +608,22 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     Identity = string.Join("\n", group.Select(c => c.Path).Distinct())
                 });
 
-            // Face tracking (VRCFaceTracking) sets its parameters over OSC, which only reaches Expression Parameters; an animator
-            // parameter named like one ("FT/v2/..." or "v2/...") that isn't listed there never receives a value.
-            // Names the animator writes itself (a clip's Animator curve or a Parameter Driver, as binary decoders do) aren't fed by OSC.
-            var written = new HashSet<string>(avatar.Playables.SelectMany(p => ClipsOf(p.Controller))
+            // Face tracking (VRCFaceTracking) sends OSC, which only reaches Expression Parameters: an animator parameter named like one ("FT/v2/..."
+            // or "v2/...") but not listed never gets a value. Names the animator writes itself (a clip's Animator curve or a Parameter Driver, as
+            // binary decoders do) aren't fed by OSC.
+            var written = new HashSet<string>(avatar.Playables.SelectMany(ClipsOf)
                 .SelectMany(c => AnimationUtility.GetCurveBindings(c)).Where(b => b.type == typeof(Animator) && b.path.Length == 0).Select(b => b.propertyName), StringComparer.Ordinal);
             written.UnionWith(DriverSets(avatar));
             var unreachable = animatorTypes.Keys.Where(n => (n.StartsWith("FT/v2/", StringComparison.Ordinal) || n.StartsWith("v2/", StringComparison.Ordinal)) && !expressionNames.Contains(n) && !written.Contains(n))
                 .OrderBy(n => n, StringComparer.Ordinal).ToList();
-            // Binary bits (JawOpen1, JawOpen2, ...Negative) carry the synced data, so they must be synced; the plain values can stay local.
+            // Binary bits (JawOpen1, JawOpen2, ...Negative) carry the synced data and must be synced; the plain value behind them can stay local. A
+            // plain value without bits (templates send the eyes so) is all others get, so it must be synced. Judge a bit by name: templates list it
+            // as Bool even where the animator has a Float.
             bool Bit(string n) => char.IsDigit(n[n.Length - 1]) || n.EndsWith("Negative", StringComparison.Ordinal);
-            var values = unreachable.Where(n => !Bit(n)).ToList();
-            var bits = unreachable.Where(Bit).ToList();
+            bool Local(string n) => !Bit(n) &&
+                new[] { "1", "2", "4", "8" }.Any(bit => animatorTypes.ContainsKey(n + bit) || expressionNames.Contains(n + bit));
+            var values = unreachable.Where(Local).ToList();
+            var synced = unreachable.Where(n => !Local(n)).ToList();
             if (unreachable.Count > 0)
                 findings.Add(new Finding
                 {
@@ -541,20 +632,21 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     Detail = "Face tracking can only send values to Expression Parameters. " + (unreachable.Count == 1 ? "This one is in the animator but missing from Expression Parameters, so it never moves: " : "These are in the animator but missing from Expression Parameters, so they never move: ") +
                         Join(unreachable, 8) + ".",
                     Fix = (values.Count > 0 && avatar.ExpressionAsset ? "List " + Join(values, 4) + " in Expression Parameters with Synced off (no synced bits). " : "") +
-                        (bits.Count > 0 ? "Add " + Join(bits, 4) + " to Expression Parameters by hand with Synced on: they carry the tracking to other players and cost " +
-                            N(bits.Count, "synced bit") + ". " : "") + "Reinstalling the face-tracking template's parameters also works.",
-                    // Only the plain values get a button; binary bits must be synced, which spends the user's bit budget.
+                        (synced.Count > 0 ? "Add " + Join(synced, 4) + " to Expression Parameters by hand with Synced on" + (synced.Any(Bit) ? " (as Bool where the name ends in a number or Negative)" : "") + ": they carry the tracking to other players and cost " +
+                            N(synced.Sum(n => Bit(n) || animatorTypes[n][0].Type == AnimatorControllerParameterType.Bool ? 1 : 8), "synced bit") + ". " : "") + "Reinstalling the face-tracking template's parameters also works.",
+                    // Only what can stay local gets a button: syncing spends the user's bit budget.
                     Data = values.Count > 0 && avatar.ExpressionAsset ? new Fixes.ExpressionAdds { Names = values.Select(n => (n, animatorTypes[n][0].Type)).ToList() } : null,
                     Identity = string.Join("\n", unreachable)
                 });
 
             if (built) return;
-            // VRChat's own controllers (left as default, so not read here) use its built-in emote and face-blend parameters.
+            var read = BehaviourReads(avatar);
+            // Emote and face-blend parameters of VRChat's own controllers (left as default, so not read here).
             foreach (var expression in avatar.Expressions.Where(e => e.Name != "VRCEmote" && e.Name != "VRCFaceBlendH" && e.Name != "VRCFaceBlendV"))
             {
                 if (!animatorTypes.TryGetValue(expression.Name, out var used))
                 {
-                    if (laterNames != null && laterNames.Contains(expression.Name)) continue; // A tool adds it at upload.
+                    if (read.Contains(expression.Name) || laterNames != null && laterNames.Contains(expression.Name)) continue; // A tool adds it at upload.
                     bool fromMenu = menuNames.Contains(expression.Name);
                     findings.Add(new Finding
                     {
@@ -563,7 +655,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                         Title = fromMenu ? "A menu control changes \"" + expression.Name + "\", but nothing reacts to it" : "Expression parameter \"" + expression.Name + "\" isn't used by anything",
                         Detail = (fromMenu ? "No animator has a parameter with this name, so the control does nothing on the avatar."
                             : "No animator has a parameter with this name, so its value goes nowhere.") +
-                            (expression.Synced ? " It still takes " + (expression.Type == AnimatorControllerParameterType.Bool ? "1 synced bit" : "8 synced bits") + "." : ""),
+                            (expression.Synced ? " It still takes " + N(expression.Bits, "synced bit") + "." : ""),
                         Fix = fromMenu ? "Add a " + expression.Type + " parameter named \"" + expression.Name + "\" to the controller that should react (usually FX), or fix the spelling in one of the two places."
                             : "If it's a leftover (an old toggle, for example), remove it from Expression Parameters. If an OSC app or a build tool fills it in, it's fine as it is.",
                         Target = avatar.ExpressionAsset
@@ -583,7 +675,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             }
         }
 
-        // Bool or Int into a Float (or Bool into Int) keeps every value, as templates intend; these lose some.
+        // A Float or Int holds every Bool, a Float every Int, as templates intend; these lose values.
         private static bool Lossy(AnimatorControllerParameterType from, AnimatorControllerParameterType to) =>
             from == AnimatorControllerParameterType.Float && (to == AnimatorControllerParameterType.Int || to == AnimatorControllerParameterType.Bool) ||
             from == AnimatorControllerParameterType.Int && to == AnimatorControllerParameterType.Bool;

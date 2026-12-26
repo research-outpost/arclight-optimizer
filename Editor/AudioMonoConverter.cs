@@ -7,42 +7,31 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // A stereo clip whose two channels are sample-for-sample identical carries its sound twice. Played as mono it
-    // comes out exactly 3 dB quieter (measured: Unity's 2D mixer with no pan, and the Oculus and Steam Audio
-    // spatializers at every distance), so the mono copy is written with +3 dB (x sqrt 2) baked in, which
-    // matches the stereo output level and balance. Elsewhere the difference is not a constant 3 dB (panned 2D,
-    // 3D without a spatializer, spread, mixer groups), so a clip is converted only when every component that
-    // references it is an AudioSource in one of the measured setups:
-    //  - spatialized: a VRC Spatial Audio Source with spatialization on, spatial blend 1, no pan, no spread;
-    //  - plain 2D: a VRC Spatial Audio Source with spatialization off, spatial blend 0, no pan, no spread.
-    // Sources without a VRC Spatial Audio Source are skipped: the SDK adds one at upload with settings that
-    // depend on the source. The boosted samples must not clip (source peak at or below -3 dBFS). The copy is
-    // written as 32-bit float WAV with the source's import settings, so only the source's own compression
-    // differs between the two. Generated clips are cached under the optimizer's cache folder.
+    // A stereo clip with sample-for-sample identical channels carries its sound twice. As mono it plays exactly 3 dB quieter (measured: Unity's 2D
+    // mixer with no pan; Oculus and Steam Audio spatializers at every distance), so the mono copy has +3 dB (x sqrt 2) baked in. Elsewhere the
+    // difference is not a constant 3 dB (panned 2D, 3D without a spatializer, spread, mixer groups), so every component referencing the clip must be
+    // an AudioSource in a measured setup:
+    // - spatialized: VRC Spatial Audio Source with spatialization on, spatial blend 1, no pan, no spread;
+    // - plain 2D: VRC Spatial Audio Source with spatialization off, spatial blend 0, no pan, no spread.
+    // No VRC Spatial Audio Source: skipped, as how VRChat plays those was not measured. Boosted samples must not clip (source peak at or below -3
+    // dBFS). The copy is 32-bit float WAV with the source's import settings, so only the source's own compression differs.
     internal static class AudioMonoConverter
     {
-        // Follows the texture cache (tests redirect it into their fixture folder).
+        // Tests redirect the texture cache into their fixture folder.
         internal static string Folder => AutomaticTextureOptimizer.CacheFolder + "/Audio";
         private const float Boost = 1.41421356f;
 
-        // Clip -> its mono +3 dB replacement, for clips every referencing component allows. A clip any source on a vetoed object
-        // holds (one whose settings an animation changes) stays as it is.
+        // Clip to mono +3 dB replacement, where every referencing component allows it. vetoed: objects whose audio settings an animation changes;
+        // clips any source on them holds stay.
         internal static Dictionary<AudioClip, AudioClip> Convert(IEnumerable<(Component Owner, AudioClip Clip)> references, ICollection<GameObject> vetoed = null)
         {
             var result = new Dictionary<AudioClip, AudioClip>();
-            // Start the pass from the on-disk record: the cache cleanup may have pruned it since the last marks, and marks
-            // left over from a pass with no end point (texture crops) are not carried into this one. See MarkUsed.
-            CacheUsage.BeginPass();
-            try
+            foreach (var group in references.GroupBy(r => r.Clip))
             {
-                foreach (var group in references.GroupBy(r => r.Clip))
-                {
-                    if (!group.All(r => Qualifies(r.Owner, r.Clip) && (vetoed == null || !vetoed.Contains(r.Owner.gameObject)))) continue;
-                    var mono = MonoCopy(group.Key);
-                    if (mono) result.Add(group.Key, mono);
-                }
+                if (!group.All(r => Qualifies(r.Owner, r.Clip) && (vetoed == null || !vetoed.Contains(r.Owner.gameObject)))) continue;
+                var mono = MonoCopy(group.Key);
+                if (mono) result.Add(group.Key, mono);
             }
-            finally { CacheUsage.FlushUsage(); } // One save for the whole pass, even when it throws part-way: clips marked used up to there keep their record.
             return result;
         }
 
@@ -50,7 +39,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         {
             if (!(owner is AudioSource source) || source.clip != clip) return false;
             if (source.outputAudioMixerGroup || source.spread != 0 || source.panStereo != 0) return false;
-            // A custom spatial-blend or spread curve drives these values by distance.
+            // Custom spatial-blend or spread curves drive these values by distance.
             if (source.GetCustomCurve(AudioSourceCurveType.SpatialBlend).length > 1 ||
                 source.GetCustomCurve(AudioSourceCurveType.Spread).length > 1) return false;
             bool? spatialized = VrcSpatialization(source.gameObject);
@@ -59,7 +48,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return false;
         }
 
-        // EnableSpatialization of an enabled VRC Spatial Audio Source on the object, or null when there is none.
+        // EnableSpatialization of the object's enabled VRC Spatial Audio Source; null: there is none.
         private static bool? VrcSpatialization(GameObject gameObject)
         {
             foreach (var component in gameObject.GetComponents<Behaviour>())
@@ -82,8 +71,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return false;
         }
 
-        // A cached or new mono +3 dB copy, or null when the clip is not an imported stereo file with identical
-        // channels and enough headroom.
+        // Null: not an imported stereo file with identical channels and enough headroom for +3 dB.
         internal static AudioClip MonoCopy(AudioClip clip)
         {
             string path = AssetDatabase.GetAssetPath(clip);
@@ -93,16 +81,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (!File.Exists(LongPath.For(path)) || !File.Exists(LongPath.For(meta))) return null;
             string hash = GeneratedFiles.SourceSignature("Arclight.Optimizer.MonoSourceSignature.", path, meta);
             if (hash == null) return null;
+            string unfit = "mono-v1:" + hash;
+            if (NotUniform.Known(unfit)) return null; // Decoded before: real stereo, or would clip.
             AutomaticTextureOptimizer.EnsureFolder(Folder);
             string output = GeneratedFiles.OutputPath(Folder, GeneratedFiles.SafeName(Path.GetFileNameWithoutExtension(path)), hash, "_mono.wav");
-            if (output == null) return null; // The cache folder is too deep for a generated name that fits within MAX_PATH.
+            if (output == null) return null; // Cache folder too deep for a generated name within MAX_PATH.
             string marker = "ArclightMono:" + hash;
-            if (File.Exists(LongPath.For(output)))
+            // Named by signature but no marker: a copy whose import was cut off. Made again.
+            if (File.Exists(LongPath.For(output)) && IsGenerated(output))
             {
-                // Only a file of ours is reused or replaced: anything else at this path is left alone.
-                if (!IsGenerated(output)) return null;
-                // Reused only while its audio is the bytes written (hash in the marker), its import settings still match the
-                // source's, and it decodes to the source's rate and length.
+                // Reused only if its audio is the bytes written (hash in the marker), settings still match the source's, and it decodes to the
+                // source's rate and length.
                 var cached = (AudioImporter)AssetImporter.GetAtPath(output);
                 var reused = AssetDatabase.LoadAssetAtPath<AudioClip>(output);
                 if (cached.userData == marker + ":" + FingerprintService.FileHash(output) && SameSettings(cached, importer) &&
@@ -120,19 +109,19 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             for (int i = 0; i < frames; i++)
             {
                 float left = samples[2 * i], right = samples[2 * i + 1];
-                if (left != right) return null; // Not the same sound on both channels.
                 float boosted = left * Boost;
-                if (boosted > 1f || boosted < -1f) return null; // Would clip.
+                // Real stereo, or it would clip.
+                if (left != right || boosted > 1f || boosted < -1f) { NotUniform.Add(unfit); return null; }
                 mono[i] = boosted;
             }
 
             var wav = FloatWav(mono, frequency);
             string copiedMeta = CopiedAudioMeta(meta, marker + ":" + FingerprintService.Hash(wav));
             if (copiedMeta == null) return null;
-            if (File.Exists(LongPath.For(output))) AssetDatabase.DeleteAsset(output); // A stale generated copy of ours (checked above).
+            copiedMeta = GeneratedFiles.KeepGuid(copiedMeta, output);
             File.WriteAllText(LongPath.For(output + ".meta"), copiedMeta); // Before the audio, so it is never imported with defaults.
             File.WriteAllBytes(LongPath.For(output), wav);
-            AssetDatabase.ImportAsset(output, ImportAssetOptions.ForceSynchronousImport);
+            AssetDatabase.ImportAsset(output, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
             var result = AssetDatabase.LoadAssetAtPath<AudioClip>(output);
             if (!result || result.channels != 1 || result.frequency != clip.frequency || result.samples != clip.samples)
             {
@@ -143,16 +132,15 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return result;
         }
 
-        // The source's samples as Unity decodes them, read from a temporary uncompressed copy (the source and its
-        // importer are never changed).
+        // As Unity decodes them, from a temporary uncompressed copy; source and importer are never changed.
         private static float[] DecodedSamples(string path, out int frequency)
         {
             frequency = 0;
-            // A fresh name each time, so the cleanup below only ever deletes this call's own copy.
+            // Fresh name, so the cleanup below only deletes this call's own copy.
             string temp = Folder + "/" + Guid.NewGuid().ToString("N") + "_decode" + Path.GetExtension(path);
             try
             {
-                File.Copy(LongPath.For(path), LongPath.For(temp), true);
+                GeneratedFiles.CopyFile(path, temp);
                 AssetDatabase.ImportAsset(temp, ImportAssetOptions.ForceSynchronousImport);
                 var importer = (AudioImporter)AssetImporter.GetAtPath(temp);
                 var settings = importer.defaultSampleSettings;
@@ -174,8 +162,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             finally { AssetDatabase.DeleteAsset(temp); }
         }
 
-        // The source's .meta with a new GUID, our user data and no asset-bundle assignment, so the copy imports with
-        // exactly the source's audio settings. Null for any layout other than one AudioImporter block.
+        // The source's .meta with a new GUID, our user data and no asset-bundle assignment: same audio settings. Null for any layout other than one
+        // AudioImporter block.
         private static string CopiedAudioMeta(string sourceMeta, string userData)
         {
             string text = File.ReadAllText(LongPath.For(sourceMeta));
@@ -193,7 +181,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return guid == 1 && importer == 1 && user == 1 ? string.Join(newline, lines) : null;
         }
 
-        // The copy imports with the source's .meta, so its settings match the source's until someone edits either.
+        // The copy imports with the source's .meta: they match until someone edits either.
         private static bool SameSettings(AudioImporter a, AudioImporter b)
         {
             if (a.forceToMono != b.forceToMono || a.loadInBackground != b.loadInBackground || a.ambisonic != b.ambisonic ||
@@ -207,7 +195,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         internal static bool IsGenerated(string path) =>
             path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) && GeneratedFiles.HasMarker<AudioImporter>(path, "ArclightMono:");
 
-        // IEEE-float WAV, so no precision is lost before Unity applies the source's own compression.
+        // IEEE float: no precision lost before the source's own compression.
         private static byte[] FloatWav(float[] samples, int frequency)
         {
             using (var stream = new MemoryStream())

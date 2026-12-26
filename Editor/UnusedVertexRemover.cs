@@ -10,41 +10,41 @@ using Object = UnityEngine.Object;
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
     // Smaller vertex data with the same pixels:
-    //  - Vertices identical in every input the vertex shader gets (every vertex stream byte, bone weights and every
-    //    blend shape delta) produce identical results; indices use the first of them and the rest go.
-    //  - Vertices no index uses are never drawn; they go, with their weights and blend shape deltas.
-    // Vertex data is copied byte for byte in its original formats, and the copy is checked against the original
-    // before it is used. Vertices are renumbered, so meshes are skipped when any material (including animation swaps)
-    // can read vertex numbering, when Cloth simulates them, and for skinned renderers that compute their bounds from
-    // the vertices every frame (Update When Offscreen), whose bounds could shrink; those only lose exact duplicates.
-    internal static class UnusedVertexRemover
+    // - Vertices identical in every vertex shader input (every stream byte, bone weights, blend shape deltas): indices use the first, the rest go.
+    // - Vertices no index uses are never drawn; they go, with their weights and deltas.
+    // Copied byte for byte in the original formats, except bone weights, which Unity stores anew in its smallest layout for them. The copy is checked
+    // against the original, and dropped when larger. Vertices are renumbered, so skipped when any material (including animation swaps) can read
+    // vertex numbering or Cloth simulates them. Skinned renderers whose bounds come from the vertices every frame (Update When Offscreen) could get
+    // smaller bounds, so they only lose exact duplicates.
+    internal sealed class UnusedVertexRemover : Pass
     {
         internal sealed class Result { public int Meshes, Vertices; }
 
-        // eligible: when given, only meshes it accepts are rebuilt (after d4rk's merge: meshes in this build's own containers).
-        internal static Result Run(AvatarAnalysis analysis, Action<Object, Object> register, Func<Mesh, bool> eligible = null)
+        internal Action<Edit, Result> Tell = (edit, done) => edit.Say("Removed " + OptimizationLog.Plural(done.Vertices, "vertex", "vertices") +
+            " that no triangle uses or that exactly repeat another from " + OptimizationLog.Plural(done.Meshes, "mesh", "meshes") + ".");
+        // Without the streams and deltas, vertices that differed only in one of them are exact repeats.
+        internal static void TellAgain(Edit edit, Result done) => edit.Say("Merged " + OptimizationLog.Plural(done.Vertices, "more duplicate vertex", "more duplicate vertices") +
+            " once unread data was removed, in " + OptimizationLog.Plural(done.Meshes, "mesh", "meshes") + ".");
+
+        internal override void Run(Edit edit)
         {
-            var result = new Result();
-            if (!analysis.Complete) return result;
-            // Welding and rebuilding read the vertex streams.
-            foreach (var group in MeshUsers.Rebuildable(analysis, eligible))
+            var done = new Result();
+            foreach (var users in edit.Meshes(Tie.MeshSwap | Tie.PropertyBlock))
             {
-                var mesh = group.Key;
-                // Update When Offscreen bounds come from the vertices: only welding, which removes exact duplicates, is safe there.
-                bool weldOnly = group.Any(r => r is SkinnedMeshRenderer s && s.updateWhenOffscreen);
-                if (group.Any(r => SkinnedMeshMerger.ReadsVertexId(r, analysis))) continue;
+                var mesh = users.Key;
+                // Update When Offscreen bounds come from the vertices: only welding exact duplicates is safe.
+                bool weldOnly = users.Any(r => r is SkinnedMeshRenderer s && s.updateWhenOffscreen);
+                if (users.Any(r => SkinnedMeshMerger.ReadsVertexId(r, edit.Avatar))) continue;
                 var copy = Compact(mesh, WeldMap(mesh), out int vertices, weldOnly);
                 if (!copy) continue;
-                register(mesh, copy);
-                MeshUsers.Assign(group, copy);
-                result.Meshes++;
-                result.Vertices += vertices;
+                edit.Draw(users, copy);
+                done.Meshes++;
+                done.Vertices += vertices;
             }
-            return result;
+            if (done.Meshes > 0) Tell(edit, done);
         }
 
-        // A copy without unused vertices, or null when there are none or the copy differs. weld (or null) maps each
-        // vertex to an identical one indices use instead.
+        // Null when no vertex is unused or the copy differs. weld (or null) maps each vertex to an identical one indices use instead.
         internal static Mesh Compact(Mesh mesh, int[] weld, out int removedVertices, bool weldOnly = false)
         {
             removedVertices = 0;
@@ -53,7 +53,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             var indices = Enumerable.Range(0, mesh.subMeshCount).Select(s => mesh.GetIndices(s, true)).ToArray();
             if (weld != null) foreach (var list in indices) for (int i = 0; i < list.Length; i++) list[i] = weld[list[i]];
             foreach (var list in indices) foreach (int i in list) used[i] = true;
-            // weldOnly: keep every vertex but the duplicates welded away, even ones no index uses.
+            // weldOnly: keep every vertex but the welded duplicates, even ones no index uses.
             if (weldOnly) for (int v = 0; v < count; v++) used[v] |= weld == null || weld[v] == v;
             var map = new int[count];
             int next = 0;
@@ -84,8 +84,13 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 using (var b = new NativeArray<BoneWeight1>(newWeights.ToArray(), Allocator.Temp))
                     copy.SetBoneWeights(a, b);
             copy.bounds = mesh.bounds;
-            MeshAndAudioOptimizer.KeepUvDensity(copy, new[] { mesh });
-            if (Same(mesh, copy, kept, weld, newPerVertex, newWeights)) return copy;
+            MeshCopy.KeepUvDensity(copy, new[] { mesh });
+            // Weights stored in one or two bytes take four in the copy, which can cost more than the vertices save.
+            if (MeshCopy.Bytes(copy) <= MeshCopy.Bytes(mesh) && Same(mesh, copy, kept, weld, newPerVertex, newWeights) && MeshCopy.SameSteps(mesh, copy))
+            {
+                MeshUtility.SetMeshCompression(copy, MeshUtility.GetMeshCompression(mesh)); // A new mesh has none.
+                return copy;
+            }
             Object.DestroyImmediate(copy);
             removedVertices = 0;
             return null;
@@ -124,21 +129,18 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 copy.SetIndices(remapped, mesh.GetTopology(s), s, false, 0);
             }
             copy.bindposes = mesh.bindposes;
-            var dv = new Vector3[mesh.vertexCount]; var dn = new Vector3[mesh.vertexCount]; var dt = new Vector3[mesh.vertexCount];
-            // AddBlendShapeFrame copies the deltas, so one set of kept-vertex buffers serves every frame.
+            // AddBlendShapeFrame copies the deltas, so one set of buffers serves every frame.
             var kv = new Vector3[kept.Length]; var kn = new Vector3[kept.Length]; var kt = new Vector3[kept.Length];
-            for (int shape = 0; shape < mesh.blendShapeCount; shape++)
-                for (int f = 0; f < mesh.GetBlendShapeFrameCount(shape); f++)
-                {
-                    mesh.GetBlendShapeFrameVertices(shape, f, dv, dn, dt);
-                    for (int v = 0; v < kept.Length; v++) { kv[v] = dv[kept[v]]; kn[v] = dn[kept[v]]; kt[v] = dt[kept[v]]; }
-                    copy.AddBlendShapeFrame(mesh.GetBlendShapeName(shape), mesh.GetBlendShapeFrameWeight(shape, f), kv, kn, kt);
-                }
+            foreach (var (shape, f, dv, dn, dt) in MeshCopy.Frames(mesh))
+            {
+                for (int v = 0; v < kept.Length; v++) { kv[v] = dv[kept[v]]; kn[v] = dn[kept[v]]; kt[v] = dt[kept[v]]; }
+                MeshCopy.AddFrame(copy, mesh, shape, f, kv, kn, kt);
+            }
             return copy;
         }
 
-        // Each vertex mapped to the first vertex identical to it in every stream byte, bone weight and blend shape delta
-        // (itself when there is none), or null when no two vertices are identical.
+        // Each vertex's first identical one in every stream byte, bone weight and blend shape delta (itself when none); null when no two are
+        // identical.
         internal static int[] WeldMap(Mesh mesh)
         {
             int count = mesh.vertexCount;
@@ -181,17 +183,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 }
             }
             if (Enumerable.Range(0, count).All(v => map[v] == v)) return null;
-            // Blend shape deltas, a frame at a time: a vertex whose deltas differ from its match keeps its own data.
-            Vector3[] dv = new Vector3[count], dn = new Vector3[count], dt = new Vector3[count];
-            for (int shape = 0; shape < mesh.blendShapeCount; shape++)
-                for (int f = 0; f < mesh.GetBlendShapeFrameCount(shape); f++)
+            // A vertex whose blend shape deltas differ from its match in any frame keeps its own data.
+            foreach (var (_, _, dv, dn, dt) in MeshCopy.Frames(mesh))
+                for (int v = 0; v < count; v++)
                 {
-                    mesh.GetBlendShapeFrameVertices(shape, f, dv, dn, dt);
-                    for (int v = 0; v < count; v++)
-                    {
-                        int m = map[v];
-                        if (m != v && !(dv[v].Equals(dv[m]) && dn[v].Equals(dn[m]) && dt[v].Equals(dt[m]))) map[v] = v;
-                    }
+                    int m = map[v];
+                    if (m != v && !(dv[v].Equals(dv[m]) && dn[v].Equals(dn[m]) && dt[v].Equals(dt[m]))) map[v] = v;
                 }
             return Enumerable.Range(0, count).All(v => map[v] == v) ? null : map;
         }
@@ -207,21 +204,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
 
-        // Every vertex input of the copy equals the original's at the kept vertices, and every index points at the same one.
+        // Every vertex input equals the original's at the kept vertices, and every index points at the same one.
         private static bool Same(Mesh a, Mesh b, int[] kept, int[] weld, List<byte> perVertex, List<BoneWeight1> weights)
         {
-            if (b.vertexCount != kept.Length || a.subMeshCount != b.subMeshCount || a.blendShapeCount != b.blendShapeCount) return false;
+            if (b.vertexCount != kept.Length || a.subMeshCount != b.subMeshCount) return false;
+            // Without the bone channels: Unity gives the copy room for only the weights its vertices have, none when each has one bone. The weights
+            // are compared below.
             var layout = new Func<Mesh, HashSet<(VertexAttribute, VertexAttributeFormat, int)>>(m =>
-                new HashSet<(VertexAttribute, VertexAttributeFormat, int)>(m.GetVertexAttributes().Select(d => (d.attribute, d.format, d.dimension))));
+                new HashSet<(VertexAttribute, VertexAttributeFormat, int)>(m.GetVertexAttributes().Where(d => d.attribute != VertexAttribute.BlendWeight &&
+                    d.attribute != VertexAttribute.BlendIndices).Select(d => (d.attribute, d.format, d.dimension))));
             if (!layout(a).SetEquals(layout(b))) return false;
-            bool Channel<T>(T[] x, T[] y)
-            {
-                if (x.Length == 0) return y.Length == 0;
-                if (y.Length != kept.Length) return false;
-                var equal = EqualityComparer<T>.Default; // What SequenceEqual compared with.
-                for (int v = 0; v < kept.Length; v++) if (!equal.Equals(x[kept[v]], y[v])) return false;
-                return true;
-            }
+            bool Channel<T>(T[] x, T[] y) => MeshCopy.Same(x, y, kept);
             if (!Channel(a.vertices, b.vertices) || !Channel(a.normals, b.normals) || !Channel(a.tangents, b.tangents) || !Channel(a.colors, b.colors)) return false;
             for (int i = 0; i < 8; i++)
             {
@@ -231,6 +224,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
             if (!a.bindposes.SequenceEqual(b.bindposes)) return false;
             if (a.GetBonesPerVertex().Length > 0 && (!b.GetBonesPerVertex().SequenceEqual(perVertex) || !b.GetAllBoneWeights().SequenceEqual(weights))) return false;
+            BoneWeight[] stored = a.boneWeights, copied = b.boneWeights;
+            if (stored.Length > 0 && (copied.Length != kept.Length || Enumerable.Range(0, kept.Length).Any(v => !StoredWeights.Same(stored[kept[v]], copied[v])))) return false;
             for (int s = 0; s < a.subMeshCount; s++)
             {
                 if (a.GetTopology(s) != b.GetTopology(s)) return false;
@@ -238,61 +233,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 if (x.Length != y.Length) return false;
                 for (int i = 0; i < x.Length; i++) if (kept[y[i]] != (weld == null ? x[i] : weld[x[i]])) return false;
             }
-            Vector3[] da = new Vector3[a.vertexCount], na = new Vector3[a.vertexCount], ta = new Vector3[a.vertexCount];
-            Vector3[] db = new Vector3[b.vertexCount], nb = new Vector3[b.vertexCount], tb = new Vector3[b.vertexCount];
-            for (int s = 0; s < a.blendShapeCount; s++)
-            {
-                if (a.GetBlendShapeName(s) != b.GetBlendShapeName(s) || a.GetBlendShapeFrameCount(s) != b.GetBlendShapeFrameCount(s)) return false;
-                for (int f = 0; f < a.GetBlendShapeFrameCount(s); f++)
-                {
-                    if (a.GetBlendShapeFrameWeight(s, f) != b.GetBlendShapeFrameWeight(s, f)) return false;
-                    a.GetBlendShapeFrameVertices(s, f, da, na, ta); b.GetBlendShapeFrameVertices(s, f, db, nb, tb);
-                    if (!Channel(da, db) || !Channel(na, nb) || !Channel(ta, tb)) return false;
-                }
-            }
-            return true;
-        }
-    }
-
-    // The renderers that share each mesh, for the passes that replace a mesh with a rebuilt copy (UnusedVertexRemover,
-    // DegenerateTriangleRemover).
-    internal static class MeshUsers
-    {
-        // A skinned renderer's mesh, or a MeshRenderer's MeshFilter mesh; null for other renderers.
-        internal static Mesh Of(Renderer renderer) =>
-            renderer is SkinnedMeshRenderer skinned ? skinned.sharedMesh
-            : renderer is MeshRenderer && renderer.GetComponent<MeshFilter>() is MeshFilter filter && filter ? filter.sharedMesh : null;
-
-        // Each mesh with the renderers that use it, when a rebuilt copy may replace it for all of them: no renderer is
-        // excluded, no animation swaps the mesh in, it is readable and eligible (when given), only renderers and filters
-        // refer to it, no renderer has extra vertex streams (they override the mesh's attributes) or is a particle shape
-        // (it can emit from the vertices, edges or triangles), and Cloth simulates none of them. Each group is checked as
-        // it is enumerated, as the passes did inline.
-        internal static IEnumerable<IGrouping<Mesh, Renderer>> Rebuildable(AvatarAnalysis analysis, Func<Mesh, bool> eligible)
-        {
-            var swaps = new HashSet<Mesh>(analysis.AnimatedObjectValues.OfType<Mesh>());
-            var users = analysis.Root.GetComponentsInChildren<Renderer>(true)
-                .Select(r => (Renderer: r, Mesh: Of(r))).Where(p => p.Mesh).GroupBy(p => p.Mesh, p => p.Renderer)
-                .Where(g => !g.Any(r => Exclusions.Excluded(r))); // A mesh an excluded renderer uses stays as it is.
-            foreach (var group in users)
-            {
-                var mesh = group.Key;
-                if (swaps.Contains(mesh) || !mesh.isReadable || eligible != null && !eligible(mesh)) continue;
-                if (analysis.ReferencesTo(mesh).Any(c => !(c is SkinnedMeshRenderer) && !(c is MeshFilter))) continue;
-                if (group.Any(r => r is MeshRenderer m && m.additionalVertexStreams || analysis.ReferencesTo(r).Any(c => c is ParticleSystem))) continue;
-                if (group.Any(r => r.GetComponent<Cloth>())) continue;
-                yield return group;
-            }
-        }
-
-        // Points every renderer at the copy (a skinned renderer through SkinnedMeshMerger.Rebind).
-        internal static void Assign(IEnumerable<Renderer> renderers, Mesh copy)
-        {
-            foreach (var renderer in renderers)
-            {
-                if (renderer is SkinnedMeshRenderer skinned) SkinnedMeshMerger.Rebind(skinned, () => skinned.sharedMesh = copy);
-                else renderer.GetComponent<MeshFilter>().sharedMesh = copy;
-            }
+            return MeshCopy.SameShapes(a, b, kept);
         }
     }
 }

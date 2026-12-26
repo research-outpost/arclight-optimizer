@@ -8,15 +8,13 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
 {
-    // Operations that cannot work, read straight from the avatar's data (VRChat creator docs and SDK 3.10.5): conditions that
-    // don't fit their parameter's type, face bindings to blendshapes the mesh lacks, writes to VRChat's read-only parameters,
-    // contacts that can never match, Play Audio choosing clips by a parameter that isn't synced, unsupported driver and layer
-    // control operations, VRChat's hard component limits and global plane colliders. Each is judged on the uploaded version
-    // (see Breakage): build tools add and rename parameters, contacts and colliders.
+    // Operations that cannot work (VRChat creator docs, SDK 3.10.5): conditions not fitting their parameter's type, face bindings to missing
+    // blendshapes, writes to read-only parameters, contacts that can never match, Play Audio choosing by an unsynced parameter, unsupported driver
+    // and layer control operations, VRChat's hard component limits, global plane colliders. Judged on the uploaded version (see Breakage): build
+    // tools add and rename parameters, contacts and colliders.
     internal static partial class AvatarAnalyzer
     {
-        // VRChat's built-in animator parameters, which VRChat sets itself: a menu or driver cannot change them. VRCEmote and
-        // VRCFaceBlendH/V are left out: menus and drivers set those on purpose.
+        // VRChat sets these itself: a menu or driver cannot. VRCEmote and VRCFaceBlendH/V left out: menus and drivers set those on purpose.
         internal static readonly HashSet<string> ReadOnlyParameters = new HashSet<string>(StringComparer.Ordinal)
         {
             "IsLocal", "PreviewMode", "Viseme", "Voice", "GestureLeft", "GestureRight", "GestureLeftWeight", "GestureRightWeight", "AngularY",
@@ -25,7 +23,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             "ScaleFactorInverse", "EyeHeightAsMeters", "EyeHeightAsPercent"
         };
 
-        // VRChat's limits per avatar (creators.vrchat.com: animator parameters and Avatar Dynamics pages).
+        // Per avatar (creators.vrchat.com: animator parameters, Avatar Dynamics).
         internal const int MaxPhysBones = 256, MaxColliders = 256, MaxContacts = 256, MaxPhysBoneTransforms = 256, MaxExpressionParameters = 8192;
 
         private static void SetupChecks(Avatar avatar, List<Finding> findings)
@@ -37,24 +35,25 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             DynamicsChecks(avatar, findings);
         }
 
-        // 1. A transition condition whose test doesn't fit its parameter's type (the parameter was recreated with another type, or
-        // the controller was edited as text): Unity never takes that transition.
+        private static bool Fits(AnimatorControllerParameterType type, AnimatorConditionMode mode)
+        {
+            switch (type)
+            {
+                case AnimatorControllerParameterType.Bool: return mode == AnimatorConditionMode.If || mode == AnimatorConditionMode.IfNot;
+                case AnimatorControllerParameterType.Trigger: return mode == AnimatorConditionMode.If;
+                case AnimatorControllerParameterType.Int:
+                    return mode == AnimatorConditionMode.Greater || mode == AnimatorConditionMode.Less || mode == AnimatorConditionMode.Equals || mode == AnimatorConditionMode.NotEqual;
+                default: return mode == AnimatorConditionMode.Greater || mode == AnimatorConditionMode.Less;
+            }
+        }
+
+        // 1. Condition whose test doesn't fit its parameter's type (parameter recreated with another type, controller edited as text): Unity never
+        //    takes that transition.
         private static void ConditionTypes(Playable playable, List<Finding> findings)
         {
             var controller = playable.Controller;
             var types = new Dictionary<string, AnimatorControllerParameterType>(StringComparer.Ordinal);
             foreach (var p in controller.parameters) types[p.name] = p.type;
-            bool Fits(AnimatorControllerParameterType type, AnimatorConditionMode mode)
-            {
-                switch (type)
-                {
-                    case AnimatorControllerParameterType.Bool: return mode == AnimatorConditionMode.If || mode == AnimatorConditionMode.IfNot;
-                    case AnimatorControllerParameterType.Trigger: return mode == AnimatorConditionMode.If;
-                    case AnimatorControllerParameterType.Int:
-                        return mode == AnimatorConditionMode.Greater || mode == AnimatorConditionMode.Less || mode == AnimatorConditionMode.Equals || mode == AnimatorConditionMode.NotEqual;
-                    default: return mode == AnimatorConditionMode.Greater || mode == AnimatorConditionMode.Less;
-                }
-            }
             var wrong = new List<string>();
             foreach (var layer in controller.layers)
                 foreach (var machine in ControllerWalk.Machines(layer.stateMachine))
@@ -81,7 +80,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             });
         }
 
-        // 2. Lip sync and eyelid blendshapes chosen on the descriptor that the mesh doesn't have.
+        // 2. Lip sync and eyelid blendshapes the mesh doesn't have.
         private static void FaceBindings(Avatar avatar, List<Finding> findings)
         {
             var wrong = new List<string>();
@@ -132,7 +131,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             });
         }
 
-        // 3. Menu controls and parameter drivers that set one of VRChat's own parameters: VRChat overwrites them, so the change never sticks.
+        // 3. Menu controls and drivers that set VRChat's own parameters: VRChat overwrites them, the change never sticks.
         private static void ReadOnlyWrites(Avatar avatar, List<Finding> findings)
         {
             var wrong = new List<string>();
@@ -165,8 +164,25 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             });
         }
 
-        // 4 to 6. State behaviours: Play Audio choosing clips by a parameter that isn't an Expression Parameter, drivers adding to a
-        // Bool, and Animator Layer Controls changing the weight of layer 0, which Unity always plays at weight 1.
+        // Expression Parameters read without an animator parameter: Play Audio's clip number, a Parameter Driver's copy source.
+        private static HashSet<string> BehaviourReads(Avatar avatar)
+        {
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var behaviour in avatar.Playables.SelectMany(p => Behaviours(p.Controller)).Where(b => b && (b.GetType().Name == "VRCAnimatorPlayAudio" || b.GetType().Name == "VRCAvatarParameterDriver")))
+                using (var serialized = new SerializedObject(behaviour))
+                {
+                    if (EnumName(serialized.FindProperty("PlaybackOrder")) == "Parameter") names.Add(serialized.FindProperty("ParameterName")?.stringValue ?? "");
+                    var entries = serialized.FindProperty("parameters");
+                    for (int i = 0; entries != null && i < entries.arraySize; i++)
+                        if (EnumName(entries.GetArrayElementAtIndex(i).FindPropertyRelative("type")) == "Copy") names.Add(entries.GetArrayElementAtIndex(i).FindPropertyRelative("source")?.stringValue ?? "");
+                }
+            return names;
+        }
+
+        private static string EnumName(SerializedProperty p) => p != null && p.propertyType == SerializedPropertyType.Enum && p.enumValueIndex >= 0 ? p.enumNames[p.enumValueIndex] : "";
+
+        // 4 to 6. Play Audio choosing by a parameter that isn't an Expression Parameter, drivers adding to a Bool, Layer Controls changing the weight
+        // of layer 0, which Unity always plays at 1.
         private static void Behaviourals(Avatar avatar, List<Finding> findings)
         {
             var expressions = new HashSet<string>(avatar.Expressions.Select(e => e.Name), StringComparer.Ordinal);
@@ -175,7 +191,6 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             var baseLayer = new List<string>();
             var silent = new List<string>();
             Playable first = null, firstAdd = null, firstBase = null, firstSilent = null;
-            string EnumName(SerializedProperty p) => p != null && p.propertyType == SerializedPropertyType.Enum && p.enumValueIndex >= 0 ? p.enumNames[p.enumValueIndex] : "";
             foreach (var playable in avatar.Playables)
             {
                 var where = Where(playable);
@@ -186,15 +201,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     string kind = behaviour.GetType().Name;
                     using (var serialized = new SerializedObject(behaviour))
                     {
-                        // A Play Audio behaviour acts on the Audio Source its Source Path names (from the avatar root). With no
-                        // object there, or no Audio Source on it, it can play, stop and set nothing. Fails closed: a behaviour
-                        // without a readable SourcePath field (another SDK layout) is not reported.
+                        // Play Audio acts on the Audio Source its Source Path names (empty: avatar root). Without that object or an Audio Source on
+                        // it, it can play, stop and set nothing. Fails closed: no readable SourcePath field (another SDK layout), no report.
                         if (kind == "VRCAnimatorPlayAudio" && serialized.FindProperty("SourcePath") is SerializedProperty sourcePath && sourcePath.propertyType == SerializedPropertyType.String)
                         {
-                            var target = string.IsNullOrEmpty(sourcePath.stringValue) ? null : avatar.Root.transform.Find(sourcePath.stringValue);
+                            var target = string.IsNullOrEmpty(sourcePath.stringValue) ? avatar.Root.transform : avatar.Root.transform.Find(sourcePath.stringValue);
                             if (!target || !target.GetComponent<AudioSource>())
                             {
-                                silent.Add(place + (string.IsNullOrEmpty(sourcePath.stringValue) ? " (no Source Path)" : " (\"" + sourcePath.stringValue + "\": " + (target ? "no Audio Source on it" : "no such object") + ")"));
+                                silent.Add(place + (string.IsNullOrEmpty(sourcePath.stringValue) ? " (no Source Path, and no Audio Source on the avatar root)" : " (\"" + sourcePath.stringValue + "\": " + (target ? "no Audio Source on it" : "no such object") + ")"));
                                 firstSilent = firstSilent ?? playable;
                             }
                         }
@@ -268,14 +282,15 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 });
         }
 
-        // 7 and 8. Contacts that can never touch anything, proximity receivers on a parameter that isn't a Float, VRChat's hard
-        // limits on PhysBones, colliders, contacts and parameters, and plane colliders set to collide globally.
+        // 7 and 8. Contacts that can never touch anything, proximity receivers on a non-Float parameter, VRChat's hard limits on PhysBones,
+        // colliders, contacts and parameters, plane colliders set to collide globally.
         private static void DynamicsChecks(Avatar avatar, List<Finding> findings)
         {
             var objects = avatar.Root.GetComponentsInChildren<Transform>(true).Where(t => !EditorOnly(t, avatar.Root.transform)).ToList();
             var components = objects.SelectMany(t => t.GetComponents<Component>()).Where(c => c).ToList();
             List<Component> Of(string type) => components.Where(c => c.GetType().Name == type).ToList();
-            var bones = Of("VRCPhysBone");
+            var physBones = new PhysBones(components);
+            var bones = physBones.All.ToList();
             var colliders = Of("VRCPhysBoneCollider");
             var senders = Of("VRCContactSender");
             var receivers = Of("VRCContactReceiver");
@@ -315,18 +330,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             if (senders.Count + receivers.Count > MaxContacts) limits.Add((senders.Count + receivers.Count) + " contacts (VRChat allows " + MaxContacts + ")");
             if (avatar.Expressions.Count > MaxExpressionParameters) limits.Add(avatar.Expressions.Count + " Expression Parameters (VRChat allows " + MaxExpressionParameters + ")");
             foreach (var bone in bones)
-                using (var serialized = new SerializedObject(bone))
-                {
-                    var root = serialized.FindProperty("rootTransform")?.objectReferenceValue as Transform ?? bone.transform;
-                    var ignore = new HashSet<Transform>();
-                    var list = serialized.FindProperty("ignoreTransforms");
-                    for (int i = 0; list != null && i < list.arraySize; i++)
-                        if (list.GetArrayElementAtIndex(i).objectReferenceValue is Transform t) ignore.Add(t);
-                    int count = 0;
-                    void Walk(Transform t) { if (ignore.Contains(t)) return; count++; foreach (Transform child in t) Walk(child); }
-                    Walk(root);
-                    if (count > MaxPhysBoneTransforms) limits.Add(PathOf(avatar, bone.gameObject) + ": one PhysBone moves " + count + " transforms (VRChat allows " + MaxPhysBoneTransforms + ")");
-                }
+            {
+                int count = physBones.Simulated(bone).Count();
+                if (count > MaxPhysBoneTransforms) limits.Add(PathOf(avatar, bone.gameObject) + ": one PhysBone moves " + count + " transforms (VRChat allows " + MaxPhysBoneTransforms + ")");
+            }
             if (limits.Count > 0)
                 findings.Add(new Finding
                 {
@@ -344,7 +351,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 {
                     var shape = serialized.FindProperty("shapeType");
                     if (shape == null || shape.propertyType != SerializedPropertyType.Enum || shape.enumValueIndex < 0 || shape.enumNames[shape.enumValueIndex] != "Plane" ||
-                        !(serialized.FindProperty("globalCollision")?.boolValue ?? false)) continue;
+                        (serialized.FindProperty("globalCollision")?.intValue ?? 0) == 0) continue; // False, True or Other (custom filters).
                     planes.Add(PathOf(avatar, collider.gameObject));
                     firstPlane = firstPlane ?? collider;
                 }

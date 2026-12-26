@@ -8,81 +8,73 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Blend shape frames keep their normal and tangent deltas even when the mesh has no normals or tangents for them to
-    // move (typically tangents, after the vertex stream stripper removed a channel no material reads). Such deltas
-    // change nothing; the frame is stored without them (less blend shape memory, and vertices whose only delta was one
-    // of them drop out of Unity's sparse blend shape data). Unity already drops all-zero deltas when a frame is added.
-    // Skipped on avatars using d4rk Avatar Optimizer, whose merge fills missing tangents with zeros, until after its merge
+    // Frames keep normal and tangent deltas even when the mesh has no such channel (typically tangents, after the vertex stream stripper). They
+    // change nothing; without them blend shapes take less memory, and vertices with no other delta drop out of Unity's sparse data. Unity already
+    // drops all-zero deltas when a frame is added. With d4rk Avatar Optimizer, whose merge fills missing tangents with zeros: only after its merge
     // (afterD4rk, on its final meshes; PostOptimizerMerge).
-    internal static class BlendShapeDeltaStripper
+    internal sealed class BlendShapeDeltaStripper : Pass
     {
         internal sealed class Result { public int Meshes, Frames, DroppedFrames; }
 
-        // afterD4rk: d4rk's merge has run (see VertexStreamStripper.Run); eligible: when given, only meshes it accepts are rebuilt.
-        internal static Result Run(AvatarAnalysis analysis, Action<Object, Object> register, bool afterD4rk = false, Func<Mesh, bool> eligible = null)
+        internal Action<Edit, Result> Tell = (edit, done) =>
         {
-            var result = new Result();
-            if (!analysis.Complete) return result;
-            var root = analysis.Root;
-            if (!afterD4rk && RivalState.Of(root).StructureChanges) return result;
-            var swaps = new HashSet<Mesh>(analysis.AnimatedObjectValues.OfType<Mesh>());
-            foreach (var group in root.GetComponentsInChildren<SkinnedMeshRenderer>(true).Where(r => r.sharedMesh).GroupBy(r => r.sharedMesh))
+            var parts = new List<string>();
+            if (done.Frames > 0) parts.Add("removed normal or tangent deltas that move nothing from " + OptimizationLog.Plural(done.Frames, "frame"));
+            if (done.DroppedFrames > 0) parts.Add("removed " + OptimizationLog.Plural(done.DroppedFrames, "frame") + " that only repeated their neighbours' interpolation");
+            edit.Say("Blend shapes on " + OptimizationLog.Plural(done.Meshes, "mesh", "meshes") + ": " + string.Join("; ", parts) + ".");
+        };
+
+        internal override Needs Needs => Needs.Animation | Needs.FinalMeshes;
+
+        internal override void Run(Edit edit)
+        {
+            var done = new Result();
+            // A plain renderer ignores shapes, but one sharing the mesh takes the copy too, so only one ships.
+            foreach (var users in edit.Meshes(~Tie.ReadWriteOff).Where(u => u.Key.blendShapeCount > 0 && u.Any(r => r is SkinnedMeshRenderer)))
             {
-                var mesh = group.Key;
-                if (mesh.blendShapeCount == 0 || !mesh.isReadable || eligible != null && !eligible(mesh) || swaps.Contains(mesh) || group.Any(Exclusions.Excluded) ||
-                    root.GetComponentsInChildren<MeshFilter>(true).Any(f => f.sharedMesh == mesh && Exclusions.Excluded(f))) continue;
-                if (analysis.ReferencesTo(mesh).Any(c => !(c is SkinnedMeshRenderer) && !(c is MeshFilter))) continue;
-                var copy = Strip(mesh, out int frames, out int dropped);
+                var copy = Strip(users.Key, out int frames, out int dropped);
                 if (!copy) continue;
-                register(mesh, copy);
-                foreach (var renderer in group) SkinnedMeshMerger.Rebind(renderer, () => renderer.sharedMesh = copy);
-                // A plain mesh renderer sharing the mesh ignores blend shapes; it takes the copy too, so only one ships.
-                foreach (var filter in root.GetComponentsInChildren<MeshFilter>(true).Where(f => f.sharedMesh == mesh)) filter.sharedMesh = copy;
-                result.Meshes++;
-                result.Frames += frames;
-                result.DroppedFrames += dropped;
+                edit.Draw(users, copy);
+                done.Meshes++;
+                done.Frames += frames;
+                done.DroppedFrames += dropped;
             }
-            return result;
+            if (done.Meshes > 0) Tell(edit, done);
         }
 
-        // A copy whose frames keep only normal and tangent deltas the mesh has a channel for, or null when none change.
+        // Drops normal and tangent deltas the mesh has no channel for. Null when none change.
         internal static Mesh Strip(Mesh mesh, out int changedFrames, out int droppedFrames)
         {
             changedFrames = 0;
             droppedFrames = 0;
-            var stored = StoredDeltas(mesh);
+            var stored = MeshCopy.StoredDeltas(mesh);
             if (stored == null) return null;
             bool normals = mesh.HasVertexAttribute(VertexAttribute.Normal), tangents = mesh.HasVertexAttribute(VertexAttribute.Tangent);
-            int count = mesh.vertexCount;
             var plan = new List<(string Name, float Weight, Vector3[] Dv, Vector3[] Dn, Vector3[] Dt)>();
             int frame = 0;
             for (int shape = 0; shape < mesh.blendShapeCount; shape++)
             {
                 var frames = new List<(string Name, float Weight, Vector3[] Dv, Vector3[] Dn, Vector3[] Dt)>();
-                for (int f = 0; f < mesh.GetBlendShapeFrameCount(shape); f++, frame++)
+                foreach (var (_, f, dv, dn, dt) in MeshCopy.Frames(mesh, s => s == shape))
                 {
-                    Vector3[] dv = new Vector3[count], dn = new Vector3[count], dt = new Vector3[count];
-                    mesh.GetBlendShapeFrameVertices(shape, f, dv, dn, dt);
                     bool keepNormals = stored[frame].Normals && normals, keepTangents = stored[frame].Tangents && tangents;
                     if (keepNormals != stored[frame].Normals || keepTangents != stored[frame].Tangents) changedFrames++;
-                    frames.Add((mesh.GetBlendShapeName(shape), mesh.GetBlendShapeFrameWeight(shape, f), dv, keepNormals ? dn : null, keepTangents ? dt : null));
+                    frame++;
+                    frames.Add((mesh.GetBlendShapeName(shape), mesh.GetBlendShapeFrameWeight(shape, f), (Vector3[])dv.Clone(), keepNormals ? (Vector3[])dn.Clone() : null, keepTangents ? (Vector3[])dt.Clone() : null));
                 }
                 droppedFrames += DropRedundant(frames);
                 plan.AddRange(frames);
             }
             if (changedFrames + droppedFrames == 0) return null;
-            var copy = Object.Instantiate(mesh);
-            copy.name = mesh.name;
-            copy.ClearBlendShapes();
-            foreach (var p in plan) copy.AddBlendShapeFrame(p.Name, p.Weight, p.Dv, p.Dn, p.Dt);
-            copy.bounds = mesh.bounds;
-            return copy;
+            return MeshCopy.Edited(mesh, copy =>
+            {
+                copy.ClearBlendShapes();
+                foreach (var p in plan) copy.AddBlendShapeFrame(p.Name, p.Weight, p.Dv, p.Dn, p.Dt);
+            });
         }
 
-        // Drops interior frames whose deltas are exactly their neighbours' linear interpolation evaluated at the dropped
-        // frame's own weight: Unity interpolates piecewise-linearly in weight, so the surviving segment reproduces the
-        // dropped frame exactly and it carries no geometry. Exact float equality only (the same lerp Unity performs); a
-        // frame that differs by one float step stays. Returns how many frames were dropped.
+        // Drops interior frames that exactly equal their neighbours' linear interpolation at their weight: Unity interpolates piecewise-linearly in
+        // weight, so nothing changes. Exact float equality (the lerp Unity performs); one float step off stays. Returns the number dropped.
         private static int DropRedundant(List<(string Name, float Weight, Vector3[] Dv, Vector3[] Dn, Vector3[] Dt)> frames)
         {
             int dropped = 0;
@@ -99,17 +91,16 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             (string Name, float Weight, Vector3[] Dv, Vector3[] Dn, Vector3[] Dt) mid,
             (string Name, float Weight, Vector3[] Dv, Vector3[] Dn, Vector3[] Dt) b)
         {
-            // Frames are authored in increasing weight; a repeated or descending weight has no interpolated point.
+            // A repeated or descending weight has no interpolated point.
             if (!(b.Weight > a.Weight) || !(mid.Weight > a.Weight) || !(mid.Weight < b.Weight)) return false;
             float t = (mid.Weight - a.Weight) / (b.Weight - a.Weight);
             return Interpolates(a.Dv, b.Dv, mid.Dv, t) && Interpolates(a.Dn, b.Dn, mid.Dn, t) && Interpolates(a.Dt, b.Dt, mid.Dt, t);
         }
 
-        // Every plane of `mid` equals a + (b - a) * t in the same float arithmetic Unity uses.
+        // Same float arithmetic as Unity: a + (b - a) * t.
         private static bool Interpolates(Vector3[] a, Vector3[] b, Vector3[] mid, float t)
         {
-            // A frame that stores no delta is only redundant when its neighbours store none either: if they do, the
-            // dropped frame would leave the surface un-deformed at its own weight.
+            // A frame without deltas is redundant only when its neighbours have none either: else the surface would deform at its weight.
             if (mid == null) return a == null && b == null;
             if (a == null || b == null) return false;
             for (int i = 0; i < mid.Length; i++)
@@ -118,20 +109,6 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     a[i].z + (b[i].z - a[i].z) * t != mid[i].z) return false;
             }
             return true;
-        }
-
-        // Whether each frame (in shape, then frame order) stores normal and tangent deltas; null when unreadable.
-        internal static (bool Normals, bool Tangents)[] StoredDeltas(Mesh mesh)
-        {
-            using (var serialized = new SerializedObject(mesh))
-            {
-                var shapes = serialized.FindProperty("m_Shapes.shapes");
-                if (shapes == null) return null;
-                var frames = Enumerable.Range(0, shapes.arraySize).Select(i => shapes.GetArrayElementAtIndex(i))
-                    .Select(s => (s.FindPropertyRelative("hasNormals")?.boolValue ?? true, s.FindPropertyRelative("hasTangents")?.boolValue ?? true)).ToArray();
-                int total = Enumerable.Range(0, mesh.blendShapeCount).Sum(mesh.GetBlendShapeFrameCount);
-                return frames.Length == total ? frames : null;
-            }
         }
     }
 }

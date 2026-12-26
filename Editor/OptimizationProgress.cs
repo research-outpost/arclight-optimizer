@@ -70,7 +70,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             shown = true;
             if (display(detail, fraction, cancellable) && cancellable)
             {
-                cancelled = true;
+                cancelled = AnalyzerBuildNotes.Cancelled = true;
                 throw new OperationCanceledException("Texture optimization cancelled.");
             }
         }

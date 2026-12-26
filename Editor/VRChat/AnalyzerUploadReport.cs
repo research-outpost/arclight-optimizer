@@ -6,8 +6,8 @@ using VRC.SDKBase.Editor.BuildPipeline;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Optional (Arclight Analyzer window): on upload, lists the avatar's problems in the console before any build step runs. It
-    // never stops the upload or changes the avatar. Play Mode and the Analyzer's own build check are left alone.
+    // Optional (Arclight Analyzer window): on upload, lists the avatar's problems in the console before any build step runs. Never stops the upload
+    // or changes the avatar. Play Mode and the Analyzer's own build check are left alone.
     internal sealed class AnalyzerUploadReport : IVRCSDKPreprocessAvatarCallback
     {
         // Before NDMF, Modular Avatar and VRCFury, so the avatar is checked as authored.
@@ -18,11 +18,15 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (!AnalyzerWindow.ReportOnUpload || AvatarAnalyzer.Building || EditorApplication.isPlayingOrWillChangePlaymode) return true;
             try
             {
-                // Problems that upload tools may fix (missing parameters, menus, the budget, unused entries, animated or driven names
-                // they add) need the window's check of the uploaded version, so they are left out here.
-                var findings = AvatarAnalyzer.Group(AvatarAnalyzer.Check(avatarGameObject))
-                    .Where(f => f.Severity != Severity.TidyUp && !AvatarAnalyzer.Breakage(f) && !f.Key.StartsWith("unused|", System.StringComparison.Ordinal)
-                        && !f.Key.StartsWith("path|", System.StringComparison.Ordinal) && f.Key != "driver").ToList();
+                // Left out: problems upload tools may fix (missing parameters, menus, the budget, unused entries, animated or driven names they add,
+                // Write Defaults VRCFury evens out). Those need the window's check of the uploaded version.
+                var ignored = AnalyzerWindow.IgnoredOnOriginal(avatarGameObject);
+                var all = AvatarAnalyzer.Group(AvatarAnalyzer.Check(avatarGameObject, images: false));
+                bool evened = RivalState.EvensOutWriteDefaults(avatarGameObject, all.Any(f => f.Key.StartsWith("wd|", System.StringComparison.Ordinal)));
+                var findings = all
+                    .Where(f => f.Severity != Severity.TidyUp && !AnalyzerWindow.IsIgnored(ignored, f) && !AvatarAnalyzer.Breakage(f) && !f.Key.StartsWith("unused|", System.StringComparison.Ordinal)
+                        && !f.Key.StartsWith("path|", System.StringComparison.Ordinal) && f.Key != "driver"
+                        && !(evened && (f.Key.StartsWith("wd|", System.StringComparison.Ordinal) || f.Key.StartsWith("emptywd|", System.StringComparison.Ordinal)))).ToList();
                 if (findings.Count == 0) return true;
                 Debug.LogWarning("Arclight Analyzer: " + AvatarAnalyzer.N(findings.Count, "problem") + " on " + avatarGameObject.name + " (Tools > Arclight > Analyzer for details).");
                 foreach (var finding in findings)

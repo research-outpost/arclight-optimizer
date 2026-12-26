@@ -7,17 +7,17 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
 {
-    // Step 2: Write Defaults, layers that never play, animation targets and parameter driver targets.
     internal static partial class AvatarAnalyzer
     {
-        // Mixed Write Defaults in FX or Gesture: the usual cause of toggles that stick or reset. Judged as authored. Base and Action
-        // are left out: VRChat's and locomotion templates mix them there by design.
+        // Usual cause of toggles that stick or reset. Judged as authored. Base and Action left out: VRChat's and locomotion templates mix them by
+        // design.
         private static void WriteDefaults(Playable playable, List<Finding> findings)
         {
             if (playable.Name != "FX" && playable.Name != "Gesture") return;
-            // States playing a Direct blend tree are left out: the recommended layout pairs Write Defaults on tree layers with off toggles.
-            var states = playable.Controller.layers.SelectMany(l => ControllerWalk.States(l.stateMachine).Select(s => (Layer: l.name, State: s.Item2)))
-                .Where(s => !(s.State.motion is BlendTree tree && tree.blendType == BlendTreeType.Direct)).ToList();
+            // Direct blend tree and additive layers left out: they need Write Defaults on whatever the rest uses; VRCFury keeps them so.
+            bool Direct(Motion motion) => motion is BlendTree tree && (tree.blendType == BlendTreeType.Direct || tree.children.Any(c => Direct(c.motion)));
+            var states = playable.Controller.layers.Where(l => l.blendingMode != AnimatorLayerBlendingMode.Additive && !ControllerWalk.States(l.stateMachine).Any(s => Direct(s.Item2.motion)))
+                .SelectMany(l => ControllerWalk.States(l.stateMachine).Select(s => (Layer: l.name, State: s.Item2))).ToList();
             var on = states.Where(s => s.State.writeDefaultValues).ToList();
             var off = states.Where(s => !s.State.writeDefaultValues).ToList();
             if (on.Count == 0 || off.Count == 0) return;
@@ -33,16 +33,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     ". Mixing the two is a common reason toggles stick or snap back.\nThe odd " + (fewer.Count == 1 ? "one is" : "ones are") + " in " + (layers.Count == 1 ? "layer " : "layers ") +
                     AvatarAnalyzer.Join(layers, 8) + ".",
                 Fix = (fewer.Count * 2 == states.Count ? "Pick one setting and use it for these states" : "Set the odd states to Write Defaults " + otherName + ", the setting most already use") +
-                    ", unless your template or an installed system needs them as they are (face tracking layers often do). States playing a Direct blend tree were left out of this count.",
+                    ", unless your template or an installed system needs them as they are (face tracking layers often do). Additive layers and layers with a Direct blend tree were left out of this count." +
+                    (playable.Name == "FX" ? " Arclight's Write Defaults option can do this in the build, if VRCFury does not build the avatar." : ""),
                 Identity = fewerName + "\n" + string.Join("\n", fewer.Select(s => s.Layer + "/" + s.State.name)),
                 Target = playable.Controller
             });
         }
 
-        // States that can't do what they look like: a Write Defaults off state with no animation keeps whatever the previous state
-        // set (the classic stuck toggle), and a transition out with no conditions and no exit time, which Unity ignores, so that way
-        // out never happens. Judged as authored.
-        private static void DeadStates(Playable playable, List<Finding> findings)
+        // States that can't do what they look like: Write Defaults off with no animation keeps what the previous state set (classic stuck toggle);
+        // Unity ignores a transition with no conditions and no exit time. Judged as authored. built: a clip that sets nothing counts as no animation
+        // (VRCFury puts one into every such state).
+        private static void DeadStates(Playable playable, List<Finding> findings, bool built = false)
         {
             var empty = new List<string>();
             var ignored = new List<string>();
@@ -50,10 +51,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             {
                 foreach (var (_, state) in ControllerWalk.States(layer.stateMachine))
                 {
-                    // FX only: hand-pose layers in Gesture often leave idle states empty on purpose.
-                    if (playable.Name == "FX" && !state.writeDefaultValues && !state.motion)
+                    // FX only: Gesture hand-pose layers often leave idle states empty on purpose.
+                    if (playable.Name == "FX" && !state.writeDefaultValues && (!state.motion || built && state.motion is AnimationClip clip && clip.empty))
                         empty.Add("\"" + state.name + "\" in layer \"" + layer.name + "\"");
-                    // Unity ignores such a transition ("needs at least one condition or an Exit Time to be valid").
+                    // Unity ignores it ("needs at least one condition or an Exit Time to be valid").
                     if (state.transitions.Any(Ignored))
                         ignored.Add("\"" + state.name + "\" in layer \"" + layer.name + "\"");
                 }
@@ -83,17 +84,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 });
         }
 
-        // Layers at weight 0 that no layer control ever raises, and layers with no states: they never do anything.
+        // Weight 0 that no layer control ever raises, or no states.
         private static void DeadLayers(Avatar avatar, Playable playable, List<Finding> findings)
         {
             var raised = new HashSet<int>();
-            int controls = 0; // Layer Controls aimed at this playable: removing a layer would shift the indices they name.
+            int controls = 0; // Removing a layer would shift the indices they name.
             foreach (var behaviour in avatar.Playables.SelectMany(p => Behaviours(p.Controller)).Where(b => b && b.GetType().Name == "VRCAnimatorLayerControl"))
                 using (var serialized = new SerializedObject(behaviour))
                 {
                     var target = serialized.FindProperty("playable");
-                    // enumValueIndex is not guaranteed to index enumNames for a stale serialized value (options come and
-                    // go across SDK versions); mirror the LayerControls guard further down.
+                    // enumValueIndex may not index enumNames for a stale serialized value (options change across SDK versions). Same guard in
+                    // LayerControls.
                     int nameIndex = target != null && target.propertyType == SerializedPropertyType.Enum ? target.enumValueIndex : -1;
                     string named = nameIndex >= 0 && nameIndex < target.enumNames.Length ? target.enumNames[nameIndex] : null;
                     if (named == null || named == playable.Name) controls++;
@@ -103,20 +104,22 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             var layers = playable.Controller.layers;
             var dead = new List<string>();
             var deadNames = new List<string>();
-            for (int i = 1; i < layers.Length; i++) // The first layer always plays at full weight.
+            // MMD dance worlds switch off the first FX layers by position: an idle layer there can be a placeholder keeping a working one out;
+            // removing it would move that one in.
+            int first = playable.Name == "FX" && layers.Skip(AnimatorLayerMerger.MmdLayers).Any(l => l.syncedLayerIndex >= 0 || ControllerWalk.States(l.stateMachine).Any()) ? AnimatorLayerMerger.MmdLayers : 1;
+            for (int i = first; i < layers.Length; i++) // The first layer always plays at full weight.
             {
                 var machine = layers[i].syncedLayerIndex >= 0 && layers[i].syncedLayerIndex < layers.Length ? layers[layers[i].syncedLayerIndex].stateMachine : layers[i].stateMachine;
                 if (Divider(layers[i].name) && !ControllerWalk.States(machine).Any()) continue;
                 if (!ControllerWalk.States(machine).Any()) { dead.Add("\"" + layers[i].name + "\" (no states)"); deadNames.Add(layers[i].name); }
-                // A weight-0 layer still runs its state machine (Unity evaluates every non-synced state machine even at
-                // weight 0), so one holding behaviours (drivers, tracking or layer controls) acts — and one whose states
-                // write defaults rewrites the defaults of everything they bind, suppressing the layers below.
+                // Unity runs every non-synced state machine even at weight 0, so a layer acts if it holds behaviours (drivers, tracking or layer
+                // controls) or animates something the stored value it writes back shows on (AnimatorLayerMerger.Unseen).
                 else if (layers[i].defaultWeight == 0 && !raised.Contains(i) && !Acts(layers[i], machine) &&
-                    !ControllerWalk.Machines(machine).SelectMany(sm => sm.states).Any(s => s.state && s.state.writeDefaultValues))
+                    !ControllerWalk.Machines(machine).SelectMany(sm => sm.states).Any(s => s.state && (s.state.writeDefaultValues || !AnimatorLayerMerger.Unseen(s.state.motion) || !AnimatorLayerMerger.Unseen(layers[i].GetOverrideMotion(s.state)))))
                 { dead.Add("\"" + layers[i].name + "\" (weight 0)"); deadNames.Add(layers[i].name); }
             }
             if (dead.Count == 0) return;
-            // Removing is safe only when no layer index can shift under a Layer Control or a synced layer, and names are unique.
+            // Only when no layer index can shift under a Layer Control or synced layer, and names are unique.
             bool removable = controls == 0 && layers.All(l => l.syncedLayerIndex < 0) && layers.Select(l => l.name).Distinct().Count() == layers.Length;
             findings.Add(new Finding
             {
@@ -138,12 +141,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             ControllerWalk.Machines(machine).Any(sm => sm.behaviours.Length > 0 || sm.states.Any(s => s.state && (s.state.behaviours.Length > 0 ||
                 layer.syncedLayerIndex >= 0 && layer.GetOverrideBehaviours(s.state).Length > 0)));
 
-        // Animator Layer Controls aimed at a layer number the target controller doesn't have: they change nothing. Only controllers the
-        // avatar sets are judged (VRChat's defaults are not read).
+        // Aimed at a layer the target controller lacks: they change nothing. Only controllers the avatar sets are judged (VRChat's defaults are not
+        // read).
         private static void LayerControls(Avatar avatar, List<Finding> findings)
         {
             var wrong = new List<string>();
-            Playable holder = null; // Where the first one is, for Show.
+            Playable holder = null; // Of the first one, for Show.
             foreach (var playable in avatar.Playables)
             {
                 var where = Where(playable);
@@ -174,7 +177,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             });
         }
 
-        // Where each behaviour sits, as "FX → layer → state" (or the layer's state machine), so a card can say which one to open.
+        // Each behaviour's place as "FX → layer → state" (or the layer's state machine), so a card can say which to open.
         private static Dictionary<StateMachineBehaviour, string> Where(Playable playable)
         {
             var where = new Dictionary<StateMachineBehaviour, string>();
@@ -188,7 +191,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             return where;
         }
 
-        // An empty layer named like "----- Hair -----" labels a section on purpose.
+        // Named like "----- Hair -----": labels a section on purpose.
         private static bool Divider(string name) =>
             name.Length >= 3 && "-=*_#/~".IndexOf(name[0]) >= 0 && name[1] == name[0] && name[2] == name[0];
 
@@ -197,30 +200,37 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 .Concat(controller.layers.Where(l => l.syncedLayerIndex >= 0 && l.syncedLayerIndex < controller.layers.Length)
                     .SelectMany(l => ControllerWalk.States(controller.layers[l.syncedLayerIndex].stateMachine).SelectMany(s => l.GetOverrideBehaviours(s.Item2))));
 
-        // One finding per object or component a clip animates that the avatar doesn't have; grouped per controller by Group.
+        // One finding per missing object or component; grouped per controller by Group.
         private static void AnimationTargets(Avatar avatar, Playable playable, List<Finding> findings)
         {
-            // Keyed by the full path and what is missing there; only the title is shortened, so two objects never share a key.
+            // Keyed by full path and what is missing; only the title is shortened, so two objects never share a key.
             var missing = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal); // Target to clip names.
-            var curves = new Dictionary<string, Fixes.Curves>(StringComparer.Ordinal); // Target to the curves themselves, for the fix.
+            var curves = new Dictionary<string, Fixes.Curves>(StringComparer.Ordinal); // Target to its curves, for the fix.
             var titles = new Dictionary<string, string>(StringComparer.Ordinal);
-            // Renderers whose mesh an animation swaps: a blendshape the starting mesh lacks may be on the swapped-in one.
-            var meshSwapped = new HashSet<string>(avatar.Playables.SelectMany(p => Clips(p.Controller)).SelectMany(AnimationUtility.GetObjectReferenceCurveBindings)
+            // An animation swaps their mesh: a blendshape the starting mesh lacks may be on the swapped-in one.
+            var meshSwapped = new HashSet<string>(avatar.Playables.SelectMany(ClipsOf).SelectMany(AnimationUtility.GetObjectReferenceCurveBindings)
                 .Where(b => b.propertyName == "m_Mesh").Select(b => b.path), StringComparer.Ordinal);
-            // Clips another Animator on the avatar also plays name paths from that Animator, not the avatar root.
+            // Clips another Animator on the avatar also plays: paths start at that Animator, not the avatar root.
             var otherAnimators = new HashSet<AnimationClip>(avatar.Root.GetComponentsInChildren<Animator>(true)
                 .Where(a => a.gameObject != avatar.Root && a.runtimeAnimatorController is AnimatorController)
                 .SelectMany(a => Clips((AnimatorController)a.runtimeAnimatorController)));
-            foreach (var clip in Clips(playable.Controller).Where(c => !otherAnimators.Contains(c)))
-                foreach (var binding in AnimationUtility.GetCurveBindings(clip).Concat(AnimationUtility.GetObjectReferenceCurveBindings(clip)))
+            foreach (var clip in ClipsOf(playable).Where(c => !otherAnimators.Contains(c)))
+            {
+                var bindings = AnimationUtility.GetCurveBindings(clip).Concat(AnimationUtility.GetObjectReferenceCurveBindings(clip)).ToList();
+                foreach (var binding in bindings)
                 {
                     if (binding.type == typeof(Animator) && binding.path.Length == 0) continue; // Parameters and muscles.
-                    var animated = AnimationUtility.GetAnimatedObject(avatar.Root, binding);
+                    var transform = AvatarAnalysis.Resolve(avatar.Root.transform, binding.path).FirstOrDefault();
+                    // No type: the script it animated is not in the project.
+                    var animated = binding.type == null ? null : AnimationUtility.GetAnimatedObject(avatar.Root, binding);
+                    // Unity's lookup cuts at every "/", so it misses an object with one in its name; the game animates it.
+                    if (!animated && transform && binding.type != null && !avatar.Root.transform.Find(binding.path))
+                        animated = binding.type == typeof(GameObject) ? transform.gameObject : typeof(Component).IsAssignableFrom(binding.type) ? transform.GetComponent(binding.type) : (UnityEngine.Object)null;
                     string shown = binding.path.Length == 0 ? "(avatar root)" : Short(binding.path);
                     string target, title;
                     if (animated)
                     {
-                        // A blendshape the mesh doesn't have (renamed or missing after a mesh update) is a common reason face tracking does nothing.
+                        // Missing blendshape (renamed or gone after a mesh update): common reason face tracking does nothing.
                         if (!(animated is SkinnedMeshRenderer renderer) || !binding.propertyName.StartsWith("blendShape.", StringComparison.Ordinal) || !renderer.sharedMesh ||
                             meshSwapped.Contains(binding.path) ||
                             renderer.sharedMesh.GetBlendShapeIndex(binding.propertyName.Substring("blendShape.".Length)) >= 0) continue;
@@ -228,18 +238,20 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                         target = binding.path + "|blendShape|" + shape;
                         title = shown + " (no blendshape \"" + shape + "\")";
                     }
+                    else if (transform && binding.type != null && AvatarAnalysis.Drives(transform, binding.type)) continue; // VRChat adds the component.
                     else
                     {
-                        var transform = binding.path.Length == 0 ? avatar.Root.transform : avatar.Root.transform.Find(binding.path);
-                        target = binding.path + (transform ? "|" + binding.type.FullName : "");
-                        title = shown + (transform ? " (no " + binding.type.Name + ")" : "");
+                        target = binding.path + (transform ? "|" + (binding.type?.FullName ?? "?") : "");
+                        title = shown + (!transform ? "" : binding.type == null ? " (a component whose script is missing)" : " (no " + binding.type.Name + ")");
                     }
                     titles[target] = title;
                     if (!missing.TryGetValue(target, out var clips)) missing[target] = clips = new HashSet<string>(StringComparer.Ordinal);
                     clips.Add(clip.name);
-                    if (!curves.TryGetValue(target, out var list)) curves[target] = list = new Fixes.Curves();
-                    list.Bindings.Add((clip, binding, binding.isPPtrCurve));
+                    var list = curves.At(target);
+                    // Not for the fix: a clip's only curve (gives it its length), and one without a type (Unity can't address it).
+                    if (binding.type != null && bindings.Count > 1) list.Bindings.Add((clip, binding, binding.isPPtrCurve));
                 }
+            }
             foreach (var pair in missing)
                 findings.Add(new Finding
                 {
@@ -248,9 +260,9 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 });
         }
 
-        // The controller's clips, walked by hand: AnimatorController.animationClips logs an error for every missing parameter.
-        internal static IEnumerable<AnimationClip> ClipsOf(AnimatorController controller) => Clips(controller);
+        internal static IEnumerable<AnimationClip> ClipsOf(Playable playable) => Clips(playable.Controller).Select(c => Played(playable.Runtime, c)).Distinct();
 
+        // Walked by hand: AnimatorController.animationClips logs an error for every missing parameter.
         private static IEnumerable<AnimationClip> Clips(AnimatorController controller)
         {
             var seen = new HashSet<Motion>();
@@ -270,7 +282,6 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             return clips;
         }
 
-        // Parameter driver entries that set or copy a parameter that no playable layer and no Expression Parameter has.
         // Every parameter name a Parameter Driver on the avatar sets.
         internal static IEnumerable<string> DriverSets(Avatar avatar)
         {
@@ -287,9 +298,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     }
         }
 
+        // Parameter driver entries that set or copy a parameter that no playable layer and no Expression Parameter has.
         private static void DriverTargets(Avatar avatar, List<Finding> findings)
         {
-            // VRChat's own controllers (left as default, so not read here) use these built-ins.
+            // Built-ins of VRChat's own controllers (left as default, so not read here).
             var known = new HashSet<string>(avatar.Playables.SelectMany(p => p.Controller.parameters.Select(q => q.name)).Concat(avatar.Expressions.Select(e => e.Name))
                 .Concat(new[] { "VRCEmote", "VRCFaceBlendH", "VRCFaceBlendV" }), StringComparer.Ordinal);
             foreach (var playable in avatar.Playables)
@@ -313,7 +325,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     }
         }
 
-        // Turns the per-target path and driver findings into one finding per controller (paths) and one for drivers.
+        // One finding per controller (paths) and one for drivers.
         internal static List<Finding> Group(List<Finding> findings)
         {
             var result = findings.Where(f => !f.Key.StartsWith("path|", StringComparison.Ordinal) && !f.Key.StartsWith("driver|", StringComparison.Ordinal)).ToList();

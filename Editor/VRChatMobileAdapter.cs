@@ -8,23 +8,20 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // VRChat SDK mobile shaders (com.vrchat.base, Sample Assets/Shaders/Mobile), audited from SDK 3.10.5.
-    // Each entry is pinned to a hash of its shader file and the include files it uses, so an SDK update that
-    // changes one shader retains only that shader's textures until it is re-audited.
-    //  - Toon Lit, Diffuse, MatCap Lit: _MainTex at UV0 with its _ST, own sampler. _MatCap is view-space.
-    //  - Bumped Diffuse, both Bumped Mapped Specular files: as above; [NoScaleOffset] _BumpMap reuses
-    //    the surface shader's uv_MainTex, i.e. _MainTex's _ST.
-    //  - Standard Lite: main maps at UV0 with _MainTex's _ST; detail albedo/normal at UV0 or UV1 (_UVSec)
-    //    with _DetailAlbedoMap's _ST; own samplers. No parallax.
-    //  - Toon Standard (+ Outline): every map uses its own _ST and sampler (atlasing is compiled out).
-    //    Masks, _MainTex and _BumpMap read UV0; emission and detail maps read UV0 or UV1 by selector;
-    //    _AudioLinkMask reads UV0-UV3 through two selectors with _MainTex's sampler; the outline pass
-    //    reads _OutlineMask at raw UV0 in the vertex stage. _Ramp and _Matcap are lookups.
-    // Texture cropping (a rewritten _MainTex tiling/offset) is allowed only for the Main and MainBump entries: their sources
-    // read _MainTex_ST in TRANSFORM_TEX / the surface shader's uv_MainTex and use the result for nothing but tex2D lookups with
-    // implicit derivatives. Standard Lite passes a scalar ddx/ddy of the transformed UV to SAMPLE_TEXTURE2D_GRAD (one gradient
-    // for both axes), and Toon Standard reads _HueShiftMask with the gradients of the untransformed UV, so in both a crop
-    // that changes the texture's size or aspect would change the mip level read: they are never cropped.
+    // VRChat SDK mobile shaders (com.vrchat.base, Sample Assets/Shaders/Mobile), audited from SDK 3.10.5. Each entry is pinned to a hash of its
+    // shader file and includes: an SDK update that changes one shader retains only that shader's textures until re-audited.
+    // - Toon Lit, Diffuse, MatCap Lit: _MainTex at UV0 with its _ST, own sampler. _MatCap is view-space.
+    // - Bumped Diffuse, both Bumped Mapped Specular files: as above; [NoScaleOffset] _BumpMap reuses the surface shader's uv_MainTex, i.e. _MainTex's
+    //   _ST.
+    // - Standard Lite: main maps at UV0 with _MainTex's _ST; detail albedo/normal at UV0 or UV1 (_UVSec) with _DetailAlbedoMap's _ST; own samplers.
+    //   No parallax.
+    // - Toon Standard (+ Outline): every map uses its own _ST and sampler (atlasing is compiled out). Masks, _MainTex, _BumpMap: UV0; emission and
+    //   detail maps: UV0 or UV1 by selector; _AudioLinkMask: UV0-UV3 through two selectors with _MainTex's sampler; the outline pass reads
+    //   _OutlineMask at raw UV0 in the vertex stage. _Ramp and _Matcap are lookups.
+    // Cropping (a rewritten _MainTex tiling/offset) only for the Main and MainBump entries: their _MainTex_ST feeds nothing but tex2D lookups with
+    // implicit derivatives (TRANSFORM_TEX / the surface shader's uv_MainTex). Never Standard Lite (passes a scalar ddx/ddy of the transformed UV to
+    // SAMPLE_TEXTURE2D_GRAD, one gradient for both axes) and Toon Standard (reads _HueShiftMask with the gradients of the untransformed UV): a crop
+    // that changes size or aspect would change the mip level read.
     // Particle shaders only draw on particle systems, which are not scanned; world shaders are not listed.
     internal sealed class VRChatMobileAdapter : ITextureSamplingAdapter
     {
@@ -73,16 +70,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return result;
         }
 
-        // Toon Standard masks read through SAMPLE_MASK (or the outline's tex2Dlod) as tex[<name>Channel].
+        // Read through SAMPLE_MASK (or the outline's tex2Dlod) as tex[<name>Channel].
         private static readonly HashSet<string> ToonStandardSelectedMasks = new HashSet<string>(StringComparer.Ordinal)
             { "_OcclusionMap", "_DetailMask", "_MetallicMap", "_GlossMap", "_MatcapMask", "_HueShiftMask", "_OutlineMask" };
 
-        // Channel reads in the pinned 3.10.5 sources. Toon Lit and MatCap Lit return alpha 1; Diffuse, Bumped
-        // Diffuse and Standard Lite are opaque surface shaders whose generated output uses UNITY_OPAQUE_ALPHA.
-        // Bumped (Mapped) Specular read _MainTex alpha as gloss. Toon Standard compiles no alpha keyword (its
-        // shader_feature line is commented out), so GetAlpha returns 1 and main alpha is never read; its masks read
-        // the channel their selector picks. _DetailAlbedoMap (alpha blends detail) keeps every channel;
-        // _ColorMask and _AudioLinkMask keep the components their settings use.
+        // Channel reads in the pinned 3.10.5 sources. Toon Lit and MatCap Lit return alpha 1; Diffuse, Bumped Diffuse and Standard Lite are opaque
+        // surface shaders whose generated output uses UNITY_OPAQUE_ALPHA. Bumped (Mapped) Specular read _MainTex alpha as gloss. Toon Standard
+        // compiles no alpha keyword (its shader_feature line is commented out): GetAlpha returns 1, main alpha is never read; masks read the channel
+        // their selector picks. _DetailAlbedoMap (alpha blends detail) keeps every channel; _ColorMask and _AudioLinkMask what their settings use.
         private static TextureChannels Channels(Material material, string property)
         {
             switch (FileOf(material.shader))
@@ -162,8 +157,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         var main = material.GetTexture("_MainTex");
                         var channels = new[] { Selector(material, "_ALMaskUVChannel"), Selector(material, "_ALEffectUVChannel") };
                         if (channels.Any(channel => channel < 0)) return Unsupported(InvalidSelector);
-                        // The vertex stage zero-initializes v2f and never fills uv23 (VertexFragment.cginc; appdata has UV0/UV1
-                        // only), so UV2/UV3 read 0 * _ST.xy + _ST.zw: one constant point at the mask's offset.
+                        // The vertex stage zero-initializes v2f and never fills uv23 (VertexFragment.cginc; appdata has UV0/UV1 only): UV2/UV3 read 0
+                        // * _ST.xy + _ST.zw, one constant point at the mask's offset.
                         var paths = channels.Select(uv => Math.Min(uv, 2)).Distinct()
                             .Select(uv => new SamplingPath { UvChannel = uv < 2 ? uv : 0,
                                 Scale = uv < 2 ? MaterialInputs.Scale(material, property) : Vector2.zero,
@@ -175,19 +170,20 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         return Supported(TextureSemantics.Data, new SamplingPath { UvChannel = 0, Label = "Toon Standard outline mask raw UV0" });
                     break;
             }
-            return Unsupported(property.IndexOf("matcap", StringComparison.OrdinalIgnoreCase) >= 0
+            var unsupported = Unsupported(property.IndexOf("matcap", StringComparison.OrdinalIgnoreCase) >= 0
                 ? "Matcaps are sampled by view-space normals; original retained."
                 : property == "_Ramp" ? "The shadow ramp is a lookup texture; original retained."
                 : "Unverified VRChat mobile shader texture property; original retained.");
+            // MatCap Lit builds the matcap coordinate per vertex from the view direction and the normal.
+            unsupported.ReadsNoOtherTransform = kind == Kind.Main && property == "_MatCap";
+            return unsupported;
         }
 
         private const string InvalidSelector = "A Toon Standard UV selector is negative or fractional, which the shader's uint conversion leaves undefined; original retained.";
 
-        // ShaderLab "Int" properties are stored as floats, "Integer" ones as ints. -1 when the value is not
-        // a non-negative whole number.
-        // AudioLinkEffects.cginc: the mask reads .rgb (_ALMaskChannel 0) or one channel (1-4, clamped), unless the emission map
-        // masks instead (_ALMaskByEmission); Scroll mode (1, or any mode through UV-based mode 3) with Use Mask and no centre-out
-        // also reads [clamp(_ALEffectMaskChannel, 0, 3)].
+        // AudioLinkEffects.cginc: the mask reads .rgb (_ALMaskChannel 0) or one channel (1-4, clamped), unless the emission map masks instead
+        // (_ALMaskByEmission); Scroll mode (1, or any mode through UV-based mode 3) with Use Mask and no centre-out also reads
+        // [clamp(_ALEffectMaskChannel, 0, 3)].
         private static TextureChannels ToonStandardAudioLinkMask(Material material)
         {
             string[] needed = { "_ALMaskByEmission", "_ALMaskChannel", "_AudioLinkMode", "_ALScrollCenterOut", "_ALEffectUseMask", "_ALEffectMaskChannel" };
@@ -204,8 +200,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return read;
         }
 
-        // Helpers.cginc ApplyColorMask: component k of the mask scales _ColorMaskColor{k}.a (albedo opacity) and
-        // _ColorMaskColor{k}.rgb * _ColorMaskEmissionStrength{k} (emission). With both zero the component adds exactly nothing.
+        // Helpers.cginc ApplyColorMask: component k of the mask scales _ColorMaskColor{k}.a (albedo opacity) and _ColorMaskColor{k}.rgb *
+        // _ColorMaskEmissionStrength{k} (emission). With both zero the component adds nothing.
         private static TextureChannels ToonStandardColorMask(Material material)
         {
             TextureChannels read = 0;
@@ -220,6 +216,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return read;
         }
 
+        // ShaderLab "Int" properties are stored as floats, "Integer" ones as ints; -1 when the value is not a non-negative whole number.
         private static int Selector(Material material, string property)
         {
             int index = material.shader.FindPropertyIndex(property);
@@ -229,7 +226,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return value >= 0 && value == Mathf.Floor(value) && value < int.MaxValue ? (int)value : -1;
         }
 
-        // Fingerprint of a shader file and its includes, line endings normalized; null if unreadable.
+        // Line endings normalized; null if unreadable.
         internal static string SourceHash(string file)
         {
             try
@@ -245,8 +242,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             catch (Exception) { return null; }
         }
 
-        // Toon Standard declares these textures only inside shader_feature blocks (CG/Definitions.cginc lines 1-28); with the
-        // keyword off a texture is not declared, so it is never read. Material keywords cannot be animated.
+        // Toon Standard declares these textures only inside shader_feature blocks (CG/Definitions.cginc lines 1-28): with the keyword off a texture
+        // is never read. Material keywords cannot be animated.
         internal static readonly (string Keyword, string[] Textures)[] ToonStandardKeywordSlots =
         {
             ("USE_OCCLUSION_MAP", new[] { "_OcclusionMap" }), // USE_EMISSION_MAP is #defined in the forward pass, so _EmissionMap is always read.
@@ -261,7 +258,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         private static string SourceFailure(string file) => ShaderAdapterRegistry.PinnedSourceFailure(Folder + file, Audited[file].Item3,
             () => SourceHash(file), "This VRChat SDK's " + Path.GetFileNameWithoutExtension(file) + " shader differs from the audited SDK 3.10.5 source; original retained.");
 
-        // croppable: see the class comment; only the entries whose _ST use was audited as lookup-only pass true.
+        // croppable: see the class comment; only entries whose _ST use was audited as lookup-only pass true.
         private static SamplingDescription UvPath(TextureSemantics semantics, int uv, Material material, string stProperty, bool croppable = false) =>
             ShaderAdapterRegistry.UvPath(Id, semantics, uv, material, stProperty, croppable);
 

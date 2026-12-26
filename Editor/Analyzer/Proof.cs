@@ -10,10 +10,9 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
 {
-    // Builds the avatar twice as an upload would, once with Arclight switched off, puts both through the same states (as it
-    // starts, every menu control, hand gesture and mouth shape), draws each from the same cameras and compares the pictures pixel by pixel.
-    // Shader time stands still, so what a shader animates is equal. Not covered: movement (PhysBones, walking,
-    // particles, audio), other lighting, blinking, and states only reached through several controls together.
+    // Builds the avatar twice as an upload would, once with Arclight off, and compares pictures pixel by pixel from the same cameras in the same
+    // states (start, every menu control, hand gesture, mouth shape). Shader time stands still. Not covered: movement (PhysBones, walking, particles,
+    // audio), other lighting, blinking, states only reached through several controls together.
     internal static class Proof
     {
         internal sealed class Difference { public string State, View; public int Worst, Pixels; public Texture2D Picture; }
@@ -21,35 +20,46 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
         internal sealed class Result
         {
             public int States, Pictures, Changing, Size;
-            public int Noise; // The largest difference between two pictures of the same copy.
+            public int Skipped; // Menu states past MaxStates, not compared.
+            public string StoodDown, Warning; // Why Arclight did less than it could on the copy, or null: VRCFury, or something else.
+            public int Noise; // Largest difference between two pictures of the same copy.
             public readonly List<Difference> Differences = new List<Difference>(); // Worst first.
+            internal void DestroyPictures() { foreach (var d in Differences) if (d.Picture) Object.DestroyImmediate(d.Picture); }
         }
 
         internal const int Size = 768;
         internal const int Visible = 8; // Of 255: a smaller difference is not counted as a changed pixel.
-        private const int MaxStates = 150, Kept = 12;
+        internal const int MaxStates = 150;
+        private const int Kept = 12;
 
-        // One copy after the other: a later optimizer can empty its output folder at every build, which would take the first
-        // copy's meshes away.
+        // One copy after the other: a later optimizer can empty its output folder at every build, taking the first copy's meshes away.
         internal static Result Run(GameObject avatar, Func<string, float, bool> progress = null)
         {
             var without = AvatarAnalyzer.WithBuilt(avatar, clone => { foreach (var c in clone.GetComponentsInChildren<AvatarTextureOptimizer>(true)) c.enabled = false; }, clone => Record(clone, progress));
-            return AvatarAnalyzer.WithBuilt(avatar, null, clone => Compare(without, clone, progress));
+            return AvatarAnalyzer.WithBuilt(avatar, null, clone =>
+            {
+                if (AnalyzerBuildNotes.Cancelled) throw new OperationCanceledException(); // Pressed while it built: only part of Arclight's work is done.
+                if (!AnalyzerBuildNotes.Ran) throw new InvalidOperationException(AnalyzerBuildNotes.Warning ?? "Arclight didn't run on the copy, so there is nothing to compare. Turn on Tools > NDM Framework > Apply on Build.");
+                var result = Compare(without, clone, progress);
+                if (AnalyzerBuildNotes.VrcfuryStoodDown) result.StoodDown = VrcfuryInterop.StoodDown;
+                else result.Warning = AnalyzerBuildNotes.Warning;
+                return result;
+            });
         }
 
-        // Every picture of one copy, compressed (raw, a large menu would take over a gigabyte).
+        // Pictures of one copy, compressed: raw, a large menu would take over a gigabyte.
         internal sealed class Recording
         {
             public List<View> Views;
             public List<(string Name, Dictionary<string, float> Values, int Mouth)> States;
             public readonly List<byte[][]> Pictures = new List<byte[][]>();
-            public int Changing, Noise;
+            public int Changing, Noise, Skipped;
         }
 
         internal static Recording Record(GameObject root, Func<string, float, bool> progress = null)
         {
-            root.SetActive(true); // An avatar switched off in the scene uploads switched on.
-            var record = new Recording { Views = Views(root), States = States(root) };
+            var record = new Recording { Views = Views(root) };
+            (record.States, record.Skipped) = States(root);
             using (var subject = new Subject(root))
             {
                 byte[][] start = null;
@@ -72,25 +82,28 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
 
         internal static Result Compare(Recording without, GameObject with, Func<string, float, bool> progress = null)
         {
-            var result = new Result { Size = Size, States = without.States.Count, Pictures = without.States.Count * without.Views.Count, Changing = without.Changing, Noise = without.Noise };
-            with.SetActive(true);
-            using (var subject = new Subject(with))
-                for (int s = 0; s < without.States.Count; s++)
-                {
-                    if (progress != null && progress("With Arclight: " + without.States[s].Name, .5f + .5f * s / without.States.Count)) throw new OperationCanceledException();
-                    subject.Set(without.States[s].Values, without.States[s].Mouth);
-                    for (int v = 0; v < without.Views.Count; v++)
+            var result = new Result { Size = Size, States = without.States.Count, Pictures = without.States.Count * without.Views.Count, Changing = without.Changing, Noise = without.Noise, Skipped = without.Skipped };
+            try
+            {
+                using (var subject = new Subject(with))
+                    for (int s = 0; s < without.States.Count; s++)
                     {
-                        byte[] before = Expand(without.Pictures[s][v]), after = subject.Draw(without.Views[v]);
-                        var (worst, pixels) = Measure(before, after);
-                        if (worst == 0) continue;
-                        var found = new Difference { State = without.States[s].Name, View = without.Views[v].Name, Worst = worst, Pixels = pixels };
-                        result.Differences.Add(found);
-                        result.Differences.Sort((x, y) => x.Pixels != y.Pixels ? y.Pixels.CompareTo(x.Pixels) : y.Worst.CompareTo(x.Worst));
-                        if (result.Differences.IndexOf(found) < Kept) found.Picture = SideBySide(before, after);
-                        foreach (var rest in result.Differences.Skip(Kept).Where(d => d.Picture)) { Object.DestroyImmediate(rest.Picture); rest.Picture = null; }
+                        if (progress != null && progress("With Arclight: " + without.States[s].Name, .5f + .5f * s / without.States.Count)) throw new OperationCanceledException();
+                        subject.Set(without.States[s].Values, without.States[s].Mouth);
+                        for (int v = 0; v < without.Views.Count; v++)
+                        {
+                            byte[] before = Expand(without.Pictures[s][v]), after = subject.Draw(without.Views[v]);
+                            var (worst, pixels) = Measure(before, after);
+                            if (worst == 0) continue;
+                            var found = new Difference { State = without.States[s].Name, View = without.Views[v].Name, Worst = worst, Pixels = pixels };
+                            result.Differences.Add(found);
+                            result.Differences.Sort((x, y) => x.Pixels != y.Pixels ? y.Pixels.CompareTo(x.Pixels) : y.Worst.CompareTo(x.Worst));
+                            if (result.Differences.IndexOf(found) < Kept) found.Picture = SideBySide(before, after);
+                            foreach (var rest in result.Differences.Skip(Kept).Where(d => d.Picture)) { Object.DestroyImmediate(rest.Picture); rest.Picture = null; }
+                        }
                     }
-                }
+            }
+            catch { result.DestroyPictures(); throw; } // Cancelled, or a picture failed: nobody else knows of them.
             return result;
         }
 
@@ -113,11 +126,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             }
         }
 
-        // The parameter values of every state, from the unoptimized copy's menu; both copies get the same ones.
-        private static List<(string Name, Dictionary<string, float> Values, int Mouth)> States(GameObject root)
+        // Per state the parameter values, from the unoptimized copy's menu, same for both copies. Skipped: how many did not fit, the menu's last
+        // ones, sliders at half before any other (a slider's ends show most of what it moves).
+        internal static (List<(string Name, Dictionary<string, float> Values, int Mouth)> States, int Skipped) States(GameObject root)
         {
             var avatar = AvatarAnalyzer.Read(root);
-            var basis = new Dictionary<string, float> { { "IsLocal", 1 }, { "Grounded", 1 }, { "Upright", 1 }, { "TrackingType", 3 }, { "ScaleFactor", 1 }, { "ScaleFactorInverse", 1 }, { "EyeHeightAsMeters", 1.6f } };
+            var basis = new Dictionary<string, float>(AvatarAnalyzer.AtLoad);
             foreach (var p in avatar.Expressions) basis[p.Name] = p.Default;
             Dictionary<string, float> With(params (string, float)[] changes)
             {
@@ -126,25 +140,28 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 return values;
             }
             var states = new List<(string, Dictionary<string, float>, int)> { ("As it starts", basis, -1) };
-            var seen = new HashSet<(string, float)>();
-            foreach (var control in avatar.Controls.Where(c => !string.IsNullOrEmpty(c.Parameter)))
-            {
-                // A toggle that starts on is tested off.
-                bool on = basis.TryGetValue(control.Parameter, out float now) && now == control.Value;
-                float value = on ? 0 : control.Value;
-                if (seen.Add((control.Parameter, value))) states.Add((control.Path + " (" + control.Parameter + " = " + value.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + ")", With((control.Parameter, value)), -1));
-            }
             string[] gestures = { "Fist", "Open hand", "Point", "Victory", "Rock'n'roll", "Finger gun", "Thumbs up" };
             foreach (string hand in new[] { "Left", "Right" })
                 for (int g = 1; g <= gestures.Length; g++) states.Add((hand + " hand: " + gestures[g - 1], With(("Gesture" + hand, g), ("Gesture" + hand + "Weight", 1)), -1));
+            var seen = new HashSet<(string, float)>();
+            void Add(AvatarAnalyzer.MenuControl control, float value)
+            {
+                if (seen.Add((control.Parameter, value))) states.Add((control.Path + " (" + control.Parameter + " = " + value.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + ")", With((control.Parameter, value)), -1));
+            }
+            var sliders = avatar.Controls.Where(c => c.Type == "Sub").ToList();
+            float Start(AvatarAnalyzer.MenuControl control) => basis.TryGetValue(control.Parameter, out float now) ? now : 0;
+            foreach (var control in avatar.Controls)
+                if (control.Type != "Sub") Add(control, Start(control) == control.Value ? 0 : control.Value); // A toggle that starts on is tested off.
+                else foreach (float end in new[] { 1, control.Value }.Where(v => v != Start(control))) Add(control, end);
+            foreach (var slider in sliders.Where(s => Start(s) != .5f)) Add(slider, .5f);
             int mouths = Mouths(root).Shapes.Length;
-            return states.Take(MaxStates).Concat(Enumerable.Range(0, mouths).Select(m => ("Mouth shape " + (m + 1), basis, m))).ToList();
+            return (states.Take(MaxStates).Concat(Enumerable.Range(0, mouths).Select(m => ("Mouth shape " + (m + 1), basis, m))).ToList(), Math.Max(0, states.Count - MaxStates));
         }
 
-        // The blend shapes VRChat's lip sync moves, by its mouth shape; the build can rename or merge them, so each copy has its own.
+        // Blend shapes VRChat's lip sync moves, by mouth shape. The build can rename or merge them, so each copy has its own.
         private static (SkinnedMeshRenderer Face, int[] Shapes) Mouths(GameObject root)
         {
-            var descriptor = AvatarAnalyzer.DescriptorOf(root);
+            var descriptor = Descriptor.Of(root);
             if (!descriptor) return (null, new int[0]);
             using (var serialized = new SerializedObject(descriptor))
             {
@@ -166,7 +183,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             var forward = root.transform.forward;
             var right = root.transform.right;
             Vector3 eyes;
-            using (var serialized = new SerializedObject(AvatarAnalyzer.DescriptorOf(root))) eyes = serialized.FindProperty("ViewPosition")?.vector3Value ?? new Vector3(0, 1.5f, 0);
+            using (var serialized = new SerializedObject(Descriptor.Of(root))) eyes = serialized.FindProperty("ViewPosition")?.vector3Value ?? new Vector3(0, 1.5f, 0);
             float height = Mathf.Max(.1f, eyes.y * 1.15f);
             var middle = root.transform.position + Vector3.up * height * .5f;
             var face = root.transform.position + root.transform.rotation * eyes - forward * eyes.z;
@@ -179,7 +196,6 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             };
         }
 
-        // One built copy in its hidden scene, with a camera and a light.
         private sealed class Subject : IDisposable
         {
             private readonly GameObject rig;
@@ -213,12 +229,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 camera.allowMSAA = false;
                 camera.renderingPath = RenderingPath.Forward;
                 camera.fieldOfView = 20;
-                // Drawn at four times the size and averaged: otherwise a rounding of a millionth flips whole pixels at edges. Not MSAA:
-                // two pictures of the same copy then differed.
+                // Drawn at four times the size and averaged: otherwise a rounding of a millionth flips whole pixels at edges. With MSAA two pictures
+                // of the same copy differed.
                 target = new RenderTexture(Size * 4, Size * 4, 24, RenderTextureFormat.ARGB32) { antiAliasing = 1 };
                 read = new Texture2D(Size, Size, TextureFormat.RGBA32, false);
                 camera.targetTexture = target;
-                // Shaders see the same moment in every picture, so what they animate over time cannot differ.
+                // Same shader time in every picture, so what shaders animate cannot differ.
                 still = new UnityEngine.Rendering.CommandBuffer { name = "Arclight Proof" };
                 still.SetGlobalVector("_Time", new Vector4(.5f, 10, 20, 30));
                 still.SetGlobalVector("_SinTime", new Vector4(Mathf.Sin(1.25f), Mathf.Sin(2.5f), Mathf.Sin(5), Mathf.Sin(10)));
@@ -228,7 +244,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                 // Several pictures are drawn in one editor frame; without this a mesh keeps the pose of the first.
                 foreach (var skin in root.GetComponentsInChildren<SkinnedMeshRenderer>(true)) { skin.forceMatrixRecalculationPerRender = true; skin.updateWhenOffscreen = true; }
                 (face, mouths) = Mouths(root);
-                var fx = AvatarAnalyzer.Read(root).Playables.FirstOrDefault(p => p.Name == "FX")?.Controller;
+                var fx = AvatarAnalyzer.Read(root).Playables.FirstOrDefault(p => p.Name == "FX")?.Runtime;
                 animator = root.GetComponent<Animator>();
                 if (!animator || !fx) { animator = null; return; }
                 // A humanoid Animator without a body layer would curl the avatar up; FX only moves objects by path.
@@ -260,7 +276,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
                     else if (p.type == AnimatorControllerParameterType.Int) animator.SetInteger(p.nameHash, Mathf.RoundToInt(value));
                     else if (p.type == AnimatorControllerParameterType.Bool) animator.SetBool(p.nameHash, value != 0);
                 }
-                for (int i = 0; i < 40; i++) animator.Update(.1f); // Long enough for toggles and expressions to settle.
+                for (int i = 0; i < 40; i++) animator.Update(.1f); // Enough for toggles and expressions to settle.
             }
 
             internal byte[] Draw(View view)
@@ -293,7 +309,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             }
         }
 
-        // The largest channel difference, and how many pixels differ by more than Visible.
+        // Pixels: how many differ by more than Visible.
         internal static (int Worst, int Pixels) Measure(byte[] a, byte[] b)
         {
             int worst = 0, pixels = 0;
@@ -311,7 +327,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             return (worst, pixels);
         }
 
-        // Without Arclight, with it, and where they differ (eight times as strong).
+        // Without Arclight, with it, and the difference (eight times as strong).
         private static Texture2D SideBySide(byte[] a, byte[] b)
         {
             var picture = new Texture2D(Size * 3, Size, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
@@ -342,14 +358,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
         private void OnEnable()
         {
             for (var t = avatar || !Selection.activeGameObject ? null : Selection.activeGameObject.transform; t && !avatar; t = t.parent)
-                if (AvatarAnalyzer.DescriptorOf(t.gameObject)) avatar = t.gameObject;
+                if (Descriptor.Of(t.gameObject)) avatar = t.gameObject;
         }
 
         private void OnDisable() => Clear();
 
         private void Clear()
         {
-            if (result != null) foreach (var d in result.Differences) if (d.Picture) DestroyImmediate(d.Picture);
+            result?.DestroyPictures();
             result = null;
             error = null;
         }
@@ -361,7 +377,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
             EditorGUILayout.LabelField("Builds the avatar with and without Arclight on hidden copies, then compares pictures of both in every menu state, hand gesture and mouth shape. " +
                 "Your avatar isn't changed. Movement, particles, sound and other lighting aren't compared. Thin differences along seams and edges are usually Arclight's edge repair, which removes padding colour that bled in.", EditorStyles.wordWrappedMiniLabel);
             var component = avatar ? avatar.GetComponent<AvatarTextureOptimizer>() : null;
-            if (avatar && !AvatarAnalyzer.DescriptorOf(avatar)) EditorGUILayout.HelpBox("Pick the avatar's root object (the one with the VRC Avatar Descriptor).", MessageType.Info);
+            if (avatar && !Descriptor.Of(avatar)) EditorGUILayout.HelpBox("Pick the avatar's root object (the one with the VRC Avatar Descriptor).", MessageType.Info);
             else if (avatar && !(component && component.enabled)) EditorGUILayout.HelpBox("This avatar has no enabled Arclight Optimizer component, so there is nothing to compare.", MessageType.Info);
             using (new EditorGUI.DisabledScope(!component || !component.enabled || EditorApplication.isPlayingOrWillChangePlaymode))
                 if (GUILayout.Button("Compare", GUILayout.Height(32))) { Compare(); GUIUtility.ExitGUI(); }
@@ -383,15 +399,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor.Analyzer
         {
             int visible = result.Differences.Count(d => d.Pixels > 0), worst = result.Differences.Select(d => d.Worst).DefaultIfEmpty().Max();
             string compared = result.States + " states, " + result.Pictures + " pictures of each version; " + result.Changing + " states change how the avatar looks. ";
-            return compared + (worst == 0 ? "Every pixel is identical."
+            return (result.StoodDown != null ? result.StoodDown + "\n\n" : "") + compared + (worst == 0 ? "Every pixel is identical."
                 : visible == 0 ? "No visible difference: no pixel is off by more than " + worst + " of 255."
                 : visible + " pictures have pixels that differ by more than " + Proof.Visible + " of 255. The worst are below.") +
-                (result.Noise > 0 ? " Two pictures of the same copy already differ by up to " + result.Noise + " of 255 (an animated shader, for example), so differences that small say nothing." : "");
+                (result.Skipped > 0 ? " " + result.Skipped + " more menu states were not compared (the limit is " + Proof.MaxStates + ")." : "") +
+                (result.Noise > 0 ? " Two pictures of the same copy already differ by up to " + result.Noise + " of 255 (an animated shader, for example), so differences that small say nothing." : "") +
+                (result.Warning != null ? " Arclight did not do all its work on this copy: " + result.Warning + "." : "");
         }
 
         private void Draw()
         {
-            EditorGUILayout.HelpBox(checkedName + ": " + Verdict(result), result.Differences.Any(d => d.Pixels > 0) ? MessageType.Warning : MessageType.Info);
+            EditorGUILayout.HelpBox(checkedName + ": " + Verdict(result), (result.StoodDown ?? result.Warning) != null || result.Differences.Any(d => d.Pixels > 0) ? MessageType.Warning : MessageType.Info);
             scroll = EditorGUILayout.BeginScrollView(scroll);
             foreach (var d in result.Differences.Where(d => d.Picture))
             {

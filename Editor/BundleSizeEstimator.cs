@@ -5,19 +5,16 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // What an avatar download carries for a texture is its compressed texture data inside the bundle (the imported
-    // GPU format with mips, then the bundle's own compression), not the PNG. This builds a throwaway bundle holding
-    // only that one asset and measures the file, so source and candidate are compared on the real import settings
-    // for the active build target. The bundle also compresses across assets, so this is a close proxy, not the
-    // exact byte count of the final upload. Nothing here touches importer or asset-bundle names of any asset.
+    // A download carries a texture's compressed data (imported GPU format with mips, then the bundle's compression), not the PNG. Measured as a
+    // throwaway bundle of only that asset, on the real import settings for the active build target. The real bundle also compresses across assets: a
+    // close proxy, not the exact upload size. Touches no importer or asset-bundle name.
     internal static class BundleSizeEstimator
     {
-        // Tests replace the build with a stub. A result of 0 or less means "no estimate available".
+        // Test stub for the build. 0 or less: no estimate available.
         internal static Func<string, long> MeasureOverride;
 
-        // A bundle build unloads every object that only managed code references, which would destroy in-memory
-        // objects other build plugins hold mid-build (and our own manifests). The scope marks every loaded object
-        // DontUnloadUnusedAsset and restores the original flags afterwards. Nested scopes share the outer one.
+        // A bundle build unloads every object only managed code references, destroying what other build plugins hold mid-build (and our own
+        // manifests). Marks every loaded object DontUnloadUnusedAsset, restores the flags afterwards. Nested scopes share the outer one.
         private static int guardDepth;
         private static System.Collections.Generic.List<(UnityEngine.Object Object, HideFlags Original)> guarded;
 
@@ -54,24 +51,22 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         private static bool WillBuild => MeasureOverride == null && !EditorApplication.isPlayingOrWillChangePlaymode;
 
-        // Whether an estimate can be attempted now (not in Play Mode; with a test stub, whether it gives estimates at all).
+        // Not in Play Mode; with a test stub, whether it gives estimates at all.
         internal static bool CanEstimate => MeasureOverride != null ? MeasureOverride(string.Empty) > 0 : !EditorApplication.isPlayingOrWillChangePlaymode;
 
-        // Hold this around work that estimates repeatedly, so the object scan happens once. A no-op when no bundle is built.
+        // Hold around repeated estimates, so the object scan happens once. No-op when no bundle is built.
         internal static KeepAlive KeepObjectsAlive() => new KeepAlive(WillBuild);
 
-        // A failed estimate (manifest missing, zero bytes, exception) is systemic, not per-texture: after the first
-        // failure for a build target, stop paying a throwaway bundle build for every later texture. Retried on the next
-        // avatar build and when the target changes; the memo below still records successes.
+        // A failed estimate (manifest missing, zero bytes, exception) is systemic, not per-texture: after the first per build target, no more
+        // throwaway builds. Retried on the next avatar build and when the target changes; the memo below still records successes.
         private static BuildTarget? failedTarget;
         private static bool retryFailed; // See ShouldRetry.
 
         internal static void BeginBuild() { failedTarget = null; retryFailed = false; }
 
-        // Whether to make a texture's result again that was recorded without an estimate. One recorded where none was
-        // possible (Play Mode) is made again wherever one is. One whose estimate was tried and failed is made again once its
-        // source can be measured. While that still fails, it costs one throwaway build per avatar build: the first failure
-        // ends these retries, and it does not stop the estimates of other textures.
+        // Whether to redo a result recorded without an estimate. Recorded where none was possible (Play Mode): redone wherever one is. Tried and
+        // failed: redone once its source can be measured. While that still fails, it costs one throwaway build per avatar build: the first failure
+        // ends these retries, not the estimates of other textures.
         internal static bool ShouldRetry(Texture source, bool attempted)
         {
             if (!CanEstimate || failedTarget == EditorUserBuildSettings.activeBuildTarget) return false;
@@ -83,7 +78,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return false;
         }
 
-        // False when no estimate could be made (Play Mode, a failed build); callers fall back to the PNG file size.
+        // False when no estimate could be made (Play Mode, failed build); callers fall back to the PNG file size.
         internal static bool TryMeasure(string assetPath, out long bytes)
         {
             bytes = 0;
@@ -96,17 +91,24 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             var target = EditorUserBuildSettings.activeBuildTarget;
             if (failedTarget == target) return false;
             string dependencyHash = AssetDatabase.GetAssetDependencyHash(assetPath).ToString();
-            // Survives domain reloads within an editor session; keyed on the asset content, its import settings and the target.
+            // Survives domain reloads within an editor session; keyed on asset content, import settings and target.
             string key = "Arclight.Optimizer.BundleBytes." + target + "." + dependencyHash;
             if (long.TryParse(SessionState.GetString(key, ""), out bytes) && bytes > 0) return true;
-            // Then the memo that survives the editor session (see PersistentBytes).
+            // Survives the editor session (see PersistentBytes).
             if (PersistentBytes.TryGet(PersistentKey(target, dependencyHash), out bytes))
             {
                 SessionState.SetString(key, bytes.ToString());
                 return true;
             }
-            bytes = 0;
+            if (!Bundle(assetPath, target, out bytes)) { failedTarget = target; return false; }
+            SessionState.SetString(key, bytes.ToString());
+            PersistentBytes.Set(PersistentKey(target, dependencyHash), bytes);
+            return true;
+        }
 
+        private static bool Bundle(string assetPath, BuildTarget target, out long bytes)
+        {
+            bytes = 0;
             string directory = Path.Combine(Path.GetDirectoryName(Application.dataPath), "Temp", "ArclightBundleSize", Guid.NewGuid().ToString("N"));
             try
             {
@@ -114,34 +116,60 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 var build = new AssetBundleBuild { assetBundleName = "size", assetNames = new[] { assetPath } };
                 AssetBundleManifest manifest;
                 using (KeepObjectsAlive())
-                    manifest = BuildPipeline.BuildAssetBundles(directory, new[] { build }, BuildAssetBundleOptions.None,
-                        EditorUserBuildSettings.activeBuildTarget);
+                    manifest = BuildPipeline.BuildAssetBundles(directory, new[] { build }, BuildAssetBundleOptions.None, target);
                 string file = Path.Combine(directory, "size");
-                if (!manifest || !File.Exists(file)) { failedTarget = target; return false; }
+                if (!manifest || !File.Exists(file)) return false;
                 bytes = new FileInfo(file).Length;
-                if (bytes <= 0) { failedTarget = target; return false; }
-                SessionState.SetString(key, bytes.ToString());
-                PersistentBytes.Set(PersistentKey(target, dependencyHash), bytes);
-                return true;
+                return bytes > 0;
             }
-            catch (Exception) { bytes = 0; failedTarget = target; return false; }
+            catch (Exception) { bytes = 0; return false; }
             finally
             {
                 try { if (Directory.Exists(directory)) Directory.Delete(directory, true); } catch (IOException) { }
             }
         }
 
-        // A measurement is a function of the asset's content and import settings (its dependency hash), the build target and
-        // the Unity version that compresses it; the package version is not part of it.
+        // A bundle also holds the asset's path and numbers from its GUID, random for a file made in the build. They move the size by some bytes (93
+        // at most seen), so sizes this close are measured again by content alone.
+        private const long Chance = 512;
+        private const string ContentGuid = "a5c11647000000000000000000000001", ContentFile = "/ArclightMeasure.asset";
+
+        // The same answer in every project and build. before/after: from TryMeasure; two close ones become the sizes the answer rests on.
+        internal static bool IsSmaller(Texture2D source, Texture2D copy, ref long before, ref long after)
+        {
+            if (MeasureOverride == null && Math.Abs(before - after) <= Chance && ContentBytes(source, out long whole) && ContentBytes(copy, out long less)) (before, after) = (whole, less);
+            return after < before;
+        }
+
+        // Size as an asset that always has the same name, path and GUID.
+        internal static bool ContentBytes(Texture2D texture, out long bytes)
+        {
+            var target = EditorUserBuildSettings.activeBuildTarget;
+            var raw = texture.GetRawTextureData();
+            string key = PersistentKey(target, "content-v1:" + FingerprintService.Hash(raw, System.Text.Encoding.UTF8.GetBytes(string.Join("|", texture.width, texture.height, TexturePass.Kept(texture)))));
+            if (PersistentBytes.TryGet(key, out bytes)) return true;
+            if (raw.Length == 0) return false;
+            string path = AutomaticTextureOptimizer.CacheFolder + ContentFile;
+            try
+            {
+                AutomaticTextureOptimizer.EnsureFolder(AutomaticTextureOptimizer.CacheFolder);
+                AssetDatabase.DeleteAsset(path); // Left by an editor that was closed meanwhile.
+                File.WriteAllText(LongPath.For(path + ".meta"), "fileFormatVersion: 2\nguid: " + ContentGuid + "\nNativeFormatImporter:\n  mainObjectFileID: 2800000\n");
+                if (!TextureCompactor.Save(texture, texture.width, texture.height, texture.mipmapCount, raw, path, "", "ArclightMeasure") || AssetDatabase.AssetPathToGUID(path) != ContentGuid || !Bundle(path, target, out bytes)) return false;
+                PersistentBytes.Set(key, bytes);
+                return true;
+            }
+            finally { AssetDatabase.DeleteAsset(path); }
+        }
+
+        // Depends on content and import settings (dependency hash), build target and the Unity version that compresses; not on the package version.
         private static string PersistentKey(BuildTarget target, string dependencyHash) =>
             target + "|" + Application.unityVersion + "|" + dependencyHash;
 
-        // Measures every not yet memoized asset in ONE bundle build (one single-asset bundle each) and records the sizes
-        // where TryMeasure finds them, so a build whose textures all miss the cache pays one throwaway build for its sources
-        // instead of one per texture. Each bundle holds exactly the asset TryMeasure's own bundle would hold; every bundle
-        // name has the same length as TryMeasure's, so the name adds the same bytes. Best effort: any failure records
-        // nothing (failures are never memoized here), and each asset is then measured on its own by TryMeasure, which keeps
-        // its failed-target rule. Returns how many sizes were recorded.
+        // Measures every not yet memoized asset in ONE build (one single-asset bundle each) and records the sizes where TryMeasure finds them: one
+        // throwaway build instead of one per texture when all miss the cache. Bundles hold exactly what TryMeasure's would, under names of the same
+        // length, so the name adds the same bytes. Best effort: a failure records nothing (never memoized here), and TryMeasure measures each on its
+        // own, keeping its failed-target rule. Returns how many sizes were recorded.
         internal static int MeasureBatch(System.Collections.Generic.IEnumerable<string> assetPaths)
         {
             if (!WillBuild) return 0;
@@ -190,12 +218,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
 
-        // Measured sizes kept across editor sessions, so an upload after a restart does not pay every throwaway bundle build
-        // again. One "key<TAB>bytes<TAB>day" line per measurement in the project's Library folder (never version-controlled,
-        // like NotUniform's memo); a later line for a key replaces an earlier one. Entries unused for
-        // CacheCleanup.AnalysisUnusedDays are dropped when the file is next loaded. Only successful measurements are written.
-        // Fails closed to "not known": an unreadable file, a malformed line or a failed write only means the bundle is built
-        // again, never that a wrong size is used. Tests that stub the measurement never reach it.
+        // Measured sizes across editor sessions, so an upload after a restart does not repeat every throwaway build. One "key<TAB>bytes<TAB>day" line
+        // each in the project's Library folder (never version-controlled, like NotUniform's memo); a key's later line wins. Entries unused for
+        // CacheCleanup.AnalysisUnusedDays are dropped at the next load. Only successes are written. An unreadable file, malformed line or failed
+        // write only means another bundle build, never a wrong size. Tests that stub the measurement never reach it.
         internal static class PersistentBytes
         {
             internal static string FileName = "Library/AvatarTextureOptimizer/bundle-bytes.txt";

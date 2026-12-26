@@ -1,71 +1,60 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using UnityEditor;
 using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Empty containers with an identity transform: an object whose only component is its Transform, at local position 0,
-    // rotation identity and scale 1 (compared exactly), always active, is a multiplication by the identity, so its children can sit on its
-    // parent with the same local values and the same world matrices, and it goes (one transform fewer to update).
+    // Removes empty containers: only a Transform, local position 0, rotation identity, scale 1 (compared exactly), always active. Children move to
+    // its parent with the same local values and world matrices (one transform fewer to update).
     // Only when nothing can tell the difference:
-    //  - nothing animates or references it, and it is not a humanoid bone of any Animator, an ancestor of one, or inside a PhysBone chain
-    //    (a chain simulates every transform below its root);
-    //  - it is not above an object a VRC Animator Play Audio behaviour names by path;
-    //  - nothing at or below it is under Arclight Exclude (its children would move);
-    //  - after the move, every animation path still names exactly what it named before: paths through it are rewritten,
-    //    and no other path starts to match (a dead path that would now find an object) or becomes ambiguous; a moved
-    //    child never shares a name with its new siblings;
-    //  - the avatar has no legacy Animation component (its clips are not rewritten here) and no generic Avatar asset on any Animator.
-    // Sibling order is kept: the children take the container's place.
-    internal static class ContainerFlattener
+    // - nothing animates or references it; not a humanoid bone of any Animator, an ancestor of one, or inside a PhysBone chain (which simulates every
+    //   transform below its root);
+    // - not above an object a VRC Animator Play Audio behaviour names by path;
+    // - nothing at or below it is under Arclight Exclude (its children would move);
+    // - every animation path still names exactly what it did: paths through it are rewritten, no other path starts to match (a dead path finding an
+    //   object) or becomes ambiguous; a moved child never shares a name with its new siblings, and an object named Body stays in its container: dance
+    //   worlds animate the path "Body" of every avatar;
+    // - not below a legacy Animation component (its clips are not rewritten here) or an Animator with a generic Avatar asset.
+    // Children take the container's place in sibling order.
+    internal sealed class ContainerFlattener : Pass
     {
-        internal sealed class Result { public int Containers; }
-
-        internal static Result Run(AvatarAnalysis analysis, AnimationRewriter rewriter)
+        internal override void Run(Edit edit)
         {
-            var result = new Result();
-            if (!analysis.Complete || analysis.PlayAudioTargets == null) return result;
+            var analysis = edit.Avatar;
+            if (analysis.PlayAudioTargets == null) return;
             var root = analysis.Root;
-            if (root.GetComponentsInChildren<Animation>(true).Any()) return result;
-            // Every Animator's rig: a generic Avatar binds by path, a humanoid one by its bones.
+            // A generic Avatar binds by path, a humanoid one by its bones.
             var animators = root.GetComponentsInChildren<Animator>(true);
-            if (animators.Any(a => a.avatar && !a.avatar.isHuman)) return result;
-            var humanoid = new List<Transform>();
-            foreach (var animator in animators.Where(a => a.isHuman))
-                for (var bone = HumanBodyBones.Hips; bone < HumanBodyBones.LastBone; bone++)
-                    if (animator.GetBoneTransform(bone) is Transform t && t) humanoid.Add(t);
-            var chainRoots = root.GetComponentsInChildren<Component>(true).Where(c => c && c.GetType().Name == "VRCPhysBone").Select(UnusedObjectRemover.PhysBoneRoot).ToList();
+            var fixedPaths = root.GetComponentsInChildren<Animation>(true).Select(a => a.transform)
+                .Concat(animators.Where(a => a.avatar && !a.avatar.isHuman).Select(a => a.transform)).ToList();
+            // Also curves for a component the object lacks: a sweep can have taken an Animator with its curves.
+            var curvePaths = analysis.CurvePaths.Where(c => c.Owner).ToList();
+            var named = new HashSet<Transform>(curvePaths.SelectMany(c => analysis.Resolved(c.Owner, c.Path)));
+            var humanoid = analysis.Humanoid;
             var audio = analysis.PlayAudioTargets;
 
             bool Qualifies(Transform t) => t != root.transform && t.childCount > 0 && t.GetComponents<Component>().Length == 1 &&
                 t.gameObject.activeSelf && Exact(t.localPosition, Vector3.zero) && Exact(t.localScale, Vector3.one) &&
                 t.localRotation.x == 0 && t.localRotation.y == 0 && t.localRotation.z == 0 && t.localRotation.w == 1 &&
-                !t.GetComponentsInChildren<Transform>(true).Any(c => Exclusions.Excluded(c.gameObject)) && !analysis.BindingsOn(t.gameObject).Any() && !analysis.BindingsOn(t).Any() &&
+                !t.GetComponentsInChildren<Transform>(true).Any(c => Exclusions.Excluded(c.gameObject)) && !named.Contains(t) && !fixedPaths.Any(t.IsChildOf) &&
                 analysis.ReferencesTo(t).Count == 0 && analysis.ReferencesTo(t.gameObject).Count == 0 &&
-                !humanoid.Any(h => h.IsChildOf(t)) && !chainRoots.Any(r => t.IsChildOf(r)) && !audio.Any(a => a.IsChildOf(t));
+                !humanoid.Any(h => h.IsChildOf(t)) && !analysis.PhysBones.InChain(t) && !audio.Any(a => a.IsChildOf(t));
 
-            // Decided deepest first on the hierarchy as it will be (flattened containers replaced by their children).
+            // Deepest first, on the resulting hierarchy.
             var flattened = new HashSet<Transform>();
             IEnumerable<Transform> Children(Transform t) => t.Cast<Transform>().SelectMany(c => flattened.Contains(c) ? Children(c) : new[] { c });
             foreach (var container in root.GetComponentsInChildren<Transform>(true).Where(Qualifies).OrderByDescending(Depth))
             {
                 var moved = Children(container).Select(c => c.name).ToList();
                 var siblings = Children(container.parent).Where(c => c != container).Select(c => c.name).ToList();
-                if (moved.Distinct().Count() != moved.Count || moved.Any(siblings.Contains)) continue;
+                if (moved.Distinct().Count() != moved.Count || moved.Any(siblings.Contains) || moved.Contains("Body")) continue;
                 flattened.Add(container);
             }
-            if (flattened.Count == 0) return result;
+            if (flattened.Count == 0) return;
 
-            // Every curve must name the same objects afterwards: as before, or through its rewritten path.
-            IEnumerable<Transform> After(Transform owner, string path)
-            {
-                IEnumerable<Transform> current = new[] { owner };
-                if (string.IsNullOrEmpty(path)) return current;
-                foreach (string part in path.Split('/')) current = current.SelectMany(t => Children(t).Where(c => c.name == part)).ToArray();
-                return current;
-            }
+            // Every curve must name the same objects afterwards.
+            IEnumerable<Transform> After(Transform owner, string path) => AvatarAnalysis.Resolve(owner, path, Children);
             string NewPath(Transform owner, Transform target)
             {
                 var names = new List<string>();
@@ -73,69 +62,46 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 names.Reverse();
                 return string.Join("/", names);
             }
-            var rewrite = new Dictionary<(Transform, string), string>();
-            foreach (var (owner, curvePath) in analysis.CurvePaths)
+            // Avatar Masks name transforms by path too: same rules, but an entry for a container itself is dropped (nothing animates it).
+            var moves = new Dictionary<(Transform, string), string>();
+            foreach (var (owner, path) in curvePaths.Concat(analysis.MaskPaths.Select(m => (m.Owner, m.Path))))
             {
-                var before = AvatarAnalysis.Resolve(owner, curvePath).ToList();
-                if (flattened.Contains(owner) || before.Any(flattened.Contains)) return result;
-                if (before.Count == 1 && flattened.Any(f => before[0].IsChildOf(f) && f.IsChildOf(owner) && f != owner))
-                {
-                    string path = NewPath(owner, before[0]);
-                    if (!After(owner, path).SequenceEqual(before)) return result;
-                    rewrite[(owner, curvePath)] = path;
-                }
-                else if (!After(owner, curvePath).OrderBy(t => t.GetInstanceID()).SequenceEqual(before.OrderBy(t => t.GetInstanceID()))) return result;
+                if (flattened.Contains(owner)) return;
+                var before = AvatarAnalysis.Resolve(owner, path).ToList();
+                if (before.Count == 1 && flattened.Contains(before[0])) { moves[(owner, path)] = null; continue; }
+                if (before.Any(flattened.Contains)) return;
+                string next = path;
+                if (before.Count == 1 && flattened.Any(f => before[0].IsChildOf(f) && f.IsChildOf(owner))) moves[(owner, path)] = next = NewPath(owner, before[0]);
+                if (!After(owner, next).OrderBy(t => t.GetInstanceID()).SequenceEqual(before.OrderBy(t => t.GetInstanceID()))) return;
             }
-
-            // Avatar Masks name transforms by path too: the same rules, except that an entry for a container itself is dropped
-            // (nothing animates a container).
-            var maskRewrite = new Dictionary<(Transform, string), string>();
-            foreach (var (owner, maskPath) in rewriter.MaskPaths())
-            {
-                if (string.IsNullOrEmpty(maskPath)) continue;
-                var before = AvatarAnalysis.Resolve(owner, maskPath).ToList();
-                if (flattened.Contains(owner)) return result;
-                if (before.Count == 1 && flattened.Contains(before[0])) maskRewrite[(owner, maskPath)] = null;
-                else if (before.Any(flattened.Contains)) return result;
-                else if (before.Count == 1 && flattened.Any(f => before[0].IsChildOf(f) && f.IsChildOf(owner) && f != owner))
-                {
-                    string path = NewPath(owner, before[0]);
-                    if (!After(owner, path).SequenceEqual(before)) return result;
-                    maskRewrite[(owner, maskPath)] = path;
-                }
-                else if (!After(owner, maskPath).OrderBy(t => t.GetInstanceID()).SequenceEqual(before.OrderBy(t => t.GetInstanceID()))) return result;
-            }
-            if (maskRewrite.Count > 0)
-                rewriter.RewriteMasks((owner, path) => maskRewrite.TryGetValue((owner, path), out string next) ? next : path);
-
-            if (rewrite.Count > 0)
-                rewriter.Rewrite((owner, binding) =>
-                {
-                    if (!rewrite.TryGetValue((owner, binding.path), out string path)) return null;
-                    // Copy and change the path: building a fresh binding would drop its flags (isPPtrCurve for a material or
-                    // mesh swap), and NDMF's SetObjectCurve refuses a binding that no longer says it carries an object.
-                    var moved = binding;
-                    moved.path = path;
-                    return moved;
-                });
+            if (analysis.Bindings.Any(b => b.Fixed && moves.ContainsKey((b.Owner, b.Curve.path)))) return;
+            if (analysis.MaskPaths.Any(m => m.Mask is AvatarMask && moves.TryGetValue((m.Owner, m.Path), out string to) && to != null)) return; // One of OtherControllers.
+            // A mask several objects use has one path for all.
+            if (analysis.MaskPaths.GroupBy(m => (m.Mask, m.Path)).Any(m => m.Select(u => moves.TryGetValue((u.Owner, u.Path), out string to) ? to : u.Path).Distinct().Skip(1).Any())) return;
+            if (moves.Count > 0) edit.MovePaths((owner, path) => moves.TryGetValue((owner, path), out string next) ? next : path);
             foreach (var container in flattened.OrderByDescending(Depth))
             {
-                var parent = container.parent;
-                int index = container.GetSiblingIndex();
-                foreach (var child in container.Cast<Transform>().ToList())
+                var children = new List<Transform>();
+                edit.Do(container, () =>
                 {
-                    child.SetParent(parent, false);
-                    child.SetSiblingIndex(index++);
-                }
-                UnityEngine.Object.DestroyImmediate(container.gameObject);
-                result.Containers++;
+                    int index = container.GetSiblingIndex();
+                    foreach (var child in container.Cast<Transform>().ToList())
+                    {
+                        children.Add(child);
+                        child.SetParent(container.parent, false);
+                        child.SetSiblingIndex(index++);
+                    }
+                }, () =>
+                {
+                    for (int i = 0; i < children.Count; i++) { children[i].SetParent(container, false); children[i].SetSiblingIndex(i); }
+                });
+                edit.Remove(container.gameObject);
             }
-            analysis.RescanReferences();
-            return result;
+            edit.Say("Removed " + OptimizationLog.Plural(flattened.Count, "empty container object") + " with an identity transform; their children sit on the parent with the same world transforms.");
         }
 
         private static int Depth(Transform t) { int d = 0; for (var p = t.parent; p; p = p.parent) d++; return d; }
-        // Unity's == on vectors and quaternions allows a small error; a container is flattened only when it is exactly identity.
+        // Unity's == on vectors and quaternions allows a small error.
         private static bool Exact(Vector3 a, Vector3 b) => a.x == b.x && a.y == b.y && a.z == b.z;
     }
 }

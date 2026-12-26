@@ -9,25 +9,22 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Also removes, per controller, VRChat built-in parameters that controller declares but never reads itself (see Run).
-    // Removes animator parameters whose name nothing else on the avatar mentions: no transition
-    // condition, blend tree, state speed/time/offset/mirror parameter, state machine behaviour (parameter drivers,
-    // layer controls and any other behaviour, read field by field), animation curve, expressions menu control, or
-    // component field (contacts, PhysBones by prefix, and anything else); the outputs of the descriptor's native face
-    // tracking ForwardToAnimator behaviours also stay, since VRChat writes those into the Animator at runtime. Such a
-    // parameter can only hold a value that nothing reads. Expression parameters all stay: OSC apps outside the avatar
-    // can read and write them, and VRChat syncs the PC and Android uploads by their list position. Nothing changes when
-    // any controller or menu cannot be read, nor while the avatar carries an Udon-named component or a d4rk Fighting
-    // Actions component: both read parameters through assets this scan cannot see (fail closed, parameters all stay).
+    // Removes animator parameters nothing else on the avatar mentions: no transition condition, blend tree, state speed/time/offset/mirror parameter,
+    // state machine behaviour (read field by field), animation curve, expressions menu control or component field (contacts, PhysBones by prefix,
+    // anything else). Also, per controller, declared VRChat built-ins it never reads itself (see Run).
+    // Stay: outputs of the descriptor's native face tracking ForwardToAnimator behaviours (VRChat writes them at runtime); all expression parameters
+    // (OSC apps can read and write them, and VRChat syncs PC and Android uploads by list position).
+    // Fail closed, nothing changes: a controller or menu cannot be read, or the avatar carries an Udon-named or d4rk Fighting Actions component (both
+    // read parameters through assets this scan cannot see).
     internal static class ParameterCleaner
     {
-        internal sealed class Result { public int Animator; public List<string> Names = new List<string>(); }
+        // Names: parameters nothing reads. IdleBuiltIns: declarations of VRChat's own parameters that only other controllers read.
+        internal sealed class Result { public int IdleBuiltIns; public List<string> Names = new List<string>(); }
 
-        // Fail-closed detection for parameter readers this scan cannot see (the class doc's stand-down).
-        // Udon: any component whose type name contains "Udon" (the SDK UdonBehaviour), plus components derived from
-        // UdonSharpBehaviour, whose concrete author-named types carry no "Udon" until the UdonSharp build converts them.
-        // d4rk Fighting Actions declares/injects its parameters at the SDK stage, after NDMF; d4rk puts its live
-        // components in the GLOBAL namespace, so the marker must match the type name — never namespace alone.
+        // Parameter readers this scan cannot see (see the class doc); fail closed. Udon: type name contains "Udon" (the SDK UdonBehaviour), or
+        // derived from UdonSharpBehaviour, whose author-named types carry no "Udon" until the UdonSharp build converts them. d4rk Fighting Actions
+        // declares/injects its parameters at the SDK stage, after NDMF; d4rk's live components are in the GLOBAL namespace, so match the type name,
+        // never namespace alone.
         private static bool InvisibleReader(Component component)
         {
             var type = component.GetType();
@@ -38,37 +35,33 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return RivalState.ReadsParametersOutsideTheScan(type);
         }
 
-        // True while the avatar carries any component that could read parameters outside this scan's view.
-        internal static bool HasInvisibleReaders(GameObject root) =>
-            root.GetComponentsInChildren<Component>(true).Any(c => c && !(c is Transform) && InvisibleReader(c));
+        internal static bool HasInvisibleReaders(GameObject root)
+        {
+            // Tools that have not built yet can still add a blend tree or controller with names not shown here. VRChat's own components (stations,
+            // the descriptor) are read elsewhere. VRCFury has built or never will: while it still has to, the animation is incomplete and nobody
+            // asks.
+            bool BringsAnimation(Component c) => c is MonoBehaviour && c.GetType().FullName?.StartsWith("VRC.", StringComparison.Ordinal) != true && !RivalState.WiresAtUpload(c.GetType()) &&
+                References.In(c).Any(field => field.objectReferenceValue is UnityEditor.Animations.BlendTree || field.objectReferenceValue is RuntimeAnimatorController);
+            return root.GetComponentsInChildren<Component>(true).Any(c => c && !(c is Transform) && (InvisibleReader(c) || BringsAnimation(c)));
+        }
 
         internal static Result Run(GameObject root, IEnumerable<VirtualAnimatorController> controllers, AvatarAnalysis analysis)
         {
             var result = new Result();
             if (!analysis.Complete) return result;
             var list = controllers.Where(c => c != null).ToList();
-            var descriptor = root.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().Name == "VRCAvatarDescriptor");
+            var descriptor = Descriptor.Of(root);
             if (!descriptor) return result;
 
-            var used = AnimatorReads(root, list, analysis);
+            var used = Readers(root, list, analysis);
             if (used == null) return result;
-            used.UnionWith(NativeForwardedParameters(descriptor));
-            bool invisibleReaders = false;
             foreach (var component in root.GetComponentsInChildren<Component>(true))
             {
                 if (!component || component == descriptor || component is Transform) continue;
-                // Fail closed: Udon programs keep parameter names in their program assets, and d4rk Fighting Actions
-                // declares its parameters and injects its states at the SDK stage, after NDMF — "unread" here proves nothing.
-                if (InvisibleReader(component)) invisibleReaders = true;
-                if (component.GetType().Name == "VRCPhysBone")
-                    using (var serialized = new SerializedObject(component))
-                    {
-                        string prefix = serialized.FindProperty("parameter")?.stringValue;
-                        if (!string.IsNullOrEmpty(prefix)) used.Add(prefix + "_*"); // Matched by prefix below.
-                    }
+                // Sent to apps over OSC, so a declared one may be used without anything here reading it.
+                if (WrittenPrefix(component) is string prefix) used.Add(prefix + "*"); // Matched by prefix below.
                 Strings(component, used);
             }
-            if (invisibleReaders) return result;
             var prefixes = used.Where(u => u.EndsWith("_*", StringComparison.Ordinal)).Select(u => u.Substring(0, u.Length - 1)).ToList();
             bool Used(string name) => used.Contains(name) || prefixes.Any(p => name.StartsWith(p, StringComparison.Ordinal));
 
@@ -77,34 +70,30 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 var unused = controller.Parameters.Keys.Where(name => !Used(name)).ToList();
                 if (unused.Count == 0) continue;
                 controller.Parameters = controller.Parameters.RemoveRange(unused);
-                result.Animator += unused.Count;
                 result.Names.AddRange(unused);
             }
 
-            // VRChat writes its built-in parameters into every Animator that declares one, and an Animator's parameters are its
-            // own: a built-in that this controller never reads (condition, tree, behaviour field, or a curve in its own clips) holds
-            // a value nothing in it uses, even when another controller reads the same name. So that declaration goes from this
-            // controller alone. A built-in no controller reads went above already.
+            // VRChat writes built-ins into every Animator that declares one, and parameters are per Animator: one this controller never reads
+            // (condition, tree, behaviour field, curve in its own clips) is useless in it even when another controller reads the name. So only this
+            // controller's declaration goes. Built-ins no controller reads went above.
             foreach (var controller in list)
             {
-                var reads = ControllerReads(controller);
+                var reads = GraphReads(new[] { controller });
                 if (reads == null) continue;
                 var idle = controller.Parameters.Keys.Where(name => BuiltIn.Contains(name) && !reads.Contains(name)).ToList();
                 if (idle.Count == 0) continue;
                 controller.Parameters = controller.Parameters.RemoveRange(idle);
-                result.Animator += idle.Count;
-                result.Names.AddRange(idle);
+                result.IdleBuiltIns += idle.Count;
             }
 
             result.Names = result.Names.Distinct().ToList();
             return result;
         }
 
-        // Parameters VRChat's native face tracking writes into the Animator at runtime: the ForwardToAnimator behaviours on
-        // the descriptor. Nothing in the animators, menus or components can mention them — the write is the runtime's, and
-        // the behaviours sit on the descriptor whose own fields this cleaner skips — yet they hold live values and FT
-        // add-ons validate their presence, so they are never dead. Read by reflection so SDKs without face tracking work.
-        private static HashSet<string> NativeForwardedParameters(Component descriptor)
+        // Written into the Animator at runtime by VRChat's native face tracking (the descriptor's ForwardToAnimator behaviours). Nothing in
+        // animators, menus or components mentions them (this cleaner skips the descriptor's own fields), yet they hold live values and FT add-ons
+        // validate their presence: never dead. By reflection, so SDKs without face tracking work.
+        internal static HashSet<string> NativeForwardedParameters(Component descriptor)
         {
             var names = new HashSet<string>(StringComparer.Ordinal);
             object Field(object instance, string name) => instance?.GetType().GetField(name)?.GetValue(instance);
@@ -117,81 +106,90 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return names;
         }
 
-        // Parameter names the animators and the menu read: transition conditions, blend trees, state parameters, behaviour fields
-        // (synced layer overrides too), Animator curves and menu controls. Not component fields. Null when a controller or the
-        // menu cannot be read.
-        internal static HashSet<string> AnimatorReads(GameObject root, IEnumerable<VirtualAnimatorController> controllers, AvatarAnalysis analysis)
+        // Prefix of the values this component writes into the animator: a PhysBone's _Angle and _IsGrabbed, a contact receiver's _SenderType and
+        // _ProximitySpeed, a raycast's _Hit and _Distance. Null when it writes none.
+        internal static string WrittenPrefix(Component component)
         {
-            var list = controllers.Where(c => c != null).ToList();
-            var descriptor = root.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().Name == "VRCAvatarDescriptor");
-            if (!descriptor) return null;
-            var used = new HashSet<string>(StringComparer.Ordinal);
-            if (!GraphReads(list, used)) return null;
+            string type = component.GetType().Name;
+            if (type != "VRCPhysBone" && type != "VRCContactReceiver" && type != "VRCRaycast") return null;
+            using (var serialized = new SerializedObject(component))
+            {
+                string name = (serialized.FindProperty("parameter") ?? serialized.FindProperty("Parameter"))?.stringValue;
+                return string.IsNullOrEmpty(name) ? null : name + "_";
+            }
+        }
+
+        // Every parameter name something besides the avatar's components can read: AnimatorReads, native face tracking, controllers of other
+        // components. Null when unknowable (fail closed): Udon programs keep names in their program assets, and d4rk Fighting Actions declares
+        // parameters and injects states at the SDK stage, after NDMF, so "unread" here proves nothing.
+        internal static HashSet<string> Readers(GameObject root, IEnumerable<VirtualAnimatorController> controllers, AvatarAnalysis analysis)
+        {
+            if (HasInvisibleReaders(root)) return null;
+            var used = AnimatorReads(root, controllers, analysis);
+            if (used == null) return null;
+            used.UnionWith(NativeForwardedParameters(Descriptor.Of(root)));
+            OtherControllers.Names(root, used);
+            return used;
+        }
+
+        // Names in the avatar's expression parameters: empty without such an asset, null when it cannot be read.
+        internal static List<string> Declared(GameObject root)
+        {
+            var names = new List<string>();
+            var expressions = Descriptor.Parameters(root);
+            if (!expressions) return names;
+            using (var serialized = new SerializedObject(expressions))
+            {
+                var parameters = serialized.FindProperty("parameters");
+                if (parameters == null) return null;
+                for (int i = 0; i < parameters.arraySize; i++) names.Add(parameters.GetArrayElementAtIndex(i).FindPropertyRelative("name").stringValue);
+            }
+            return names;
+        }
+
+        // Read by animators and menu: transition conditions, blend trees, state parameters, behaviour fields (synced layer overrides too), Animator
+        // curves, menu controls. Not component fields. Null when a controller or the menu cannot be read.
+        private static HashSet<string> AnimatorReads(GameObject root, IEnumerable<VirtualAnimatorController> controllers, AvatarAnalysis analysis)
+        {
+            if (!Descriptor.Of(root)) return null;
+            var used = GraphReads(controllers);
+            if (used == null) return null;
             foreach (var binding in analysis.Bindings.Where(b => b.Curve.type == typeof(Animator))) used.Add(binding.Property);
 
-            Object menu;
-            using (var serialized = new SerializedObject(descriptor))
-            {
-                // The descriptor's own strings (visemes, eye bones, collider names) are not parameters; its menu is read
-                // separately.
-                menu = serialized.FindProperty("expressionsMenu")?.objectReferenceValue;
-            }
+            var menu = Descriptor.Menu(root);
             if (menu && !MenuStrings(menu, used, new HashSet<Object>())) return null;
-            used.Remove(null); // Inactive state parameters.
             return used;
         }
 
-        // What the controllers' own graphs read: transition conditions, blend trees, state parameters and every behaviour field
-        // (synced layer overrides too). False when a graph cannot be walked.
-        private static bool GraphReads(IEnumerable<VirtualAnimatorController> controllers, HashSet<string> used)
-        {
-            var list = controllers.Where(c => c != null).ToList();
-            try
-            {
-                foreach (var node in list.SelectMany(c => c.AllReachableNodes()))
-                    switch (node)
-                    {
-                        case VirtualTransitionBase transition:
-                            foreach (var condition in transition.Conditions) used.Add(condition.parameter);
-                            break;
-                        case VirtualBlendTree tree:
-                            used.Add(tree.BlendParameter); used.Add(tree.BlendParameterY);
-                            foreach (var child in tree.Children) used.Add(child.DirectBlendParameter);
-                            break;
-                        case VirtualState state:
-                            used.Add(state.SpeedParameter); used.Add(state.TimeParameter); used.Add(state.CycleOffsetParameter); used.Add(state.MirrorParameter);
-                            foreach (var behaviour in state.Behaviours) Strings(behaviour, used);
-                            break;
-                        case VirtualStateMachine machine:
-                            foreach (var behaviour in machine.Behaviours) Strings(behaviour, used);
-                            break;
-                    }
-            }
-            catch (Exception) { return false; }
-            // A synced layer keeps its own behaviours for the states it shares; AllReachableNodes does not visit them.
-            foreach (var behaviour in list.SelectMany(c => c.Layers).SelectMany(l => l.SyncedLayerBehaviourOverrides.Values.SelectMany(v => v)))
-                Strings(behaviour, used);
-            return true;
-        }
-
-        // What one controller reads by itself: its graph (GraphReads) and the Animator curves of its own clips. Null when the
-        // controller cannot be walked.
-        private static HashSet<string> ControllerReads(VirtualAnimatorController controller)
+        // Read by the controllers themselves: transition conditions, blend trees, state parameters, Animator curves, behaviour fields (synced layer
+        // overrides too). Null when a graph cannot be walked.
+        private static HashSet<string> GraphReads(IEnumerable<VirtualAnimatorController> controllers)
         {
             var used = new HashSet<string>(StringComparer.Ordinal);
-            if (!GraphReads(new[] { controller }, used)) return null;
             try
             {
-                foreach (var clip in controller.AllReachableNodes().OfType<VirtualClip>())
-                    foreach (var binding in clip.GetFloatCurveBindings().Where(b => b.type == typeof(Animator)))
-                        used.Add(binding.propertyName);
+                foreach (var controller in controllers.Where(c => c != null))
+                {
+                    foreach (var node in controller.AllReachableNodes()) used.UnionWith(Names(node));
+                    foreach (var behaviour in AnimatorLayerMerger.AllBehaviours(controller)) Strings(behaviour, used);
+                }
             }
             catch (Exception) { return null; }
-            used.Remove(null);
             return used;
         }
 
-        // VRChat's built-in parameters: VRChat or OSC may read them whatever the animators do, so drivers writing them stay.
+        // What a transition, blend tree or state reads by itself, and what a clip animates. Without what behaviours name.
+        internal static IEnumerable<string> Names(VirtualNode node)
+        {
+            var names = node is VirtualTransitionBase transition ? transition.Conditions.Select(c => c.parameter)
+                : node is VirtualBlendTree tree ? tree.Children.Select(c => c.DirectBlendParameter).Append(tree.BlendParameter).Append(tree.BlendParameterY)
+                : node is VirtualState state ? new[] { state.SpeedParameter, state.TimeParameter, state.CycleOffsetParameter, state.MirrorParameter }
+                : node is VirtualClip clip ? clip.GetFloatCurveBindings().Where(b => b.type == typeof(Animator)).Select(b => b.propertyName)
+                : Enumerable.Empty<string>();
+            return names.Where(name => name != null);
+        }
+
+        // VRChat or OSC may read these whatever the animators do, so drivers writing them stay.
         internal static readonly HashSet<string> BuiltIn = new HashSet<string>(StringComparer.Ordinal)
         {
             "IsLocal", "PreviewMode", "Viseme", "Voice", "GestureLeft", "GestureRight", "GestureLeftWeight", "GestureRightWeight",
@@ -201,35 +199,27 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             "VRCFaceBlendH", "VRCFaceBlendV"
         };
 
-        // Removes parameter driver entries that Set, Add or Copy into a parameter nothing reads: no transition, blend tree,
-        // state parameter, other behaviour field (a Copy source counts), animation curve, menu control or component field
-        // mentions it, it is not an expression parameter (OSC and sync can read those) and not one of VRChat's built-in
-        // parameters. Such a write changes nothing anyone can observe. A driver left with no entries is removed, so a toggle
-        // layer that only carried it can fold. Random entries stay (they draw from the shared random sequence). Drivers in
-        // synced layer overrides are read but not changed. Repeats until stable: a removed Copy entry no longer reads its source.
-        // The same fail-closed stand-down as Run(): a driver writing into a parameter only an Udon program asset or a
-        // d4rk Fighting Actions state reads looks dead to this scan but is not.
-        internal static int RemoveDeadDrivers(GameObject root, IEnumerable<VirtualAnimatorController> controllers, AvatarAnalysis analysis)
+        // Removes driver entries that Set, Add or Copy into a parameter nothing reads: no transition, blend tree, state parameter, other behaviour
+        // field (a Copy source counts), animation curve, menu control or component field, and neither an expression parameter (OSC and sync can read
+        // those) nor a VRChat built-in. Emptied drivers go, so a toggle layer that only carried one can fold. Random entries stay (they draw from the
+        // shared random sequence). Drivers in synced layer overrides are read, not changed. Repeats until stable: a removed Copy entry no longer
+        // reads its source.
+        // forApps: outputs of contacts and PhysBones stay for apps outside VRChat (Keep Parameters for OSC Apps). What a known app reads stays
+        // without it (OscApps).
+        // Fail-closed like Run(): a parameter only an Udon program asset or a d4rk Fighting Actions state reads looks dead here but is not.
+        internal static int RemoveDeadDrivers(GameObject root, IEnumerable<VirtualAnimatorController> controllers, AvatarAnalysis analysis, bool forApps)
         {
             if (!analysis.Complete) return 0;
             if (HasInvisibleReaders(root)) return 0;
             var list = controllers.Where(c => c != null).ToList();
-            var descriptor = root.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().Name == "VRCAvatarDescriptor");
+            var descriptor = Descriptor.Of(root);
             if (!descriptor) return 0;
             var keep = new HashSet<string>(BuiltIn, StringComparer.Ordinal);
-            Object menu, expressions;
-            using (var serialized = new SerializedObject(descriptor))
-            {
-                menu = serialized.FindProperty("expressionsMenu")?.objectReferenceValue;
-                expressions = serialized.FindProperty("expressionParameters")?.objectReferenceValue;
-            }
-            if (expressions)
-                using (var serialized = new SerializedObject(expressions))
-                {
-                    var parameters = serialized.FindProperty("parameters");
-                    if (parameters == null) return 0;
-                    for (int i = 0; i < parameters.arraySize; i++) keep.Add(parameters.GetArrayElementAtIndex(i).FindPropertyRelative("name").stringValue);
-                }
+            var menu = Descriptor.Menu(root);
+            var declared = Declared(root);
+            if (declared == null) return 0;
+            keep.UnionWith(declared);
+            OtherControllers.Names(root, keep);
             int removed = 0;
             for (int round = 0; round < 8; round++)
             {
@@ -238,25 +228,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 try
                 {
                     foreach (var node in list.SelectMany(c => c.AllReachableNodes()))
-                        switch (node)
-                        {
-                            case VirtualTransitionBase transition:
-                                foreach (var condition in transition.Conditions) read.Add(condition.parameter);
-                                break;
-                            case VirtualBlendTree tree:
-                                read.Add(tree.BlendParameter); read.Add(tree.BlendParameterY);
-                                foreach (var child in tree.Children) read.Add(child.DirectBlendParameter);
-                                break;
-                            case VirtualState state:
-                                read.Add(state.SpeedParameter); read.Add(state.TimeParameter); read.Add(state.CycleOffsetParameter); read.Add(state.MirrorParameter);
-                                foreach (var behaviour in state.Behaviours) Reads(behaviour, read);
-                                owners.Add((() => state.Behaviours, b => state.Behaviours = b));
-                                break;
-                            case VirtualStateMachine machine:
-                                foreach (var behaviour in machine.Behaviours) Reads(behaviour, read);
-                                owners.Add((() => machine.Behaviours, b => machine.Behaviours = b));
-                                break;
-                        }
+                    {
+                        read.UnionWith(Names(node));
+                        if (node is VirtualState state) owners.Add((() => state.Behaviours, b => state.Behaviours = b));
+                        else if (node is VirtualStateMachine machine) owners.Add((() => machine.Behaviours, b => machine.Behaviours = b));
+                    }
+                    foreach (var behaviour in owners.SelectMany(o => o.Get())) Reads(behaviour, read);
                 }
                 catch (Exception) { return removed; }
                 foreach (var behaviour in list.SelectMany(c => c.Layers).SelectMany(l => l.SyncedLayerBehaviourOverrides.Values.SelectMany(v => v)))
@@ -265,17 +242,13 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 foreach (var component in root.GetComponentsInChildren<Component>(true))
                 {
                     if (!component || component == descriptor || component is Transform) continue;
-                    if (component.GetType().Name == "VRCPhysBone")
-                        using (var serialized = new SerializedObject(component))
-                        {
-                            string prefix = serialized.FindProperty("parameter")?.stringValue;
-                            if (!string.IsNullOrEmpty(prefix)) read.Add(prefix + "_*");
-                        }
+                    // Matched by prefix below. What a contact or PhysBone sends counts as read only when kept for apps.
+                    if ((forApps || component.GetType().Name == "VRCRaycast") && WrittenPrefix(component) is string prefix) read.Add(prefix + "*");
                     Strings(component, read);
                 }
                 if (menu && !MenuStrings(menu, read, new HashSet<Object>())) return removed;
                 var prefixes = read.Where(u => u != null && u.EndsWith("_*", StringComparison.Ordinal)).Select(u => u.Substring(0, u.Length - 1)).ToList();
-                bool Read(string name) => read.Contains(name) || prefixes.Any(p => name.StartsWith(p, StringComparison.Ordinal));
+                bool Read(string name) => read.Contains(name) || OscApps.Reads(name) || prefixes.Any(p => name.StartsWith(p, StringComparison.Ordinal));
 
                 int before = removed;
                 foreach (var (get, set) in owners)
@@ -291,7 +264,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
         private static bool IsDriver(StateMachineBehaviour behaviour) => behaviour && behaviour.GetType().Name == "VRCAvatarParameterDriver";
 
-        // Removes the driver's dead entries; true when nothing is left, so the driver itself can go.
+        // True when nothing is left, so the driver itself can go.
         private static bool Strip(StateMachineBehaviour driver, Func<string, bool> read, ref int removed)
         {
             using (var serialized = new SerializedObject(driver))
@@ -312,33 +285,27 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             }
         }
 
-        // What a behaviour reads: every string field, except the parameters a driver writes (its entries' "name").
+        // Every string field, except the parameters a driver writes (its entries' "name").
         private static void Reads(StateMachineBehaviour behaviour, HashSet<string> into)
         {
-            if (!IsDriver(behaviour)) { Strings(behaviour, into); return; }
-            using (var serialized = new SerializedObject(behaviour))
-            {
-                var iterator = serialized.GetIterator();
-                while (iterator.Next(true))
-                    if (iterator.propertyType == SerializedPropertyType.String && !string.IsNullOrEmpty(iterator.stringValue) &&
-                        !(iterator.propertyPath.StartsWith("parameters.Array.data[", StringComparison.Ordinal) && iterator.propertyPath.EndsWith("].name", StringComparison.Ordinal)))
-                        into.Add(iterator.stringValue);
-            }
+            bool Written(string path) => path.StartsWith("parameters.Array.data[", StringComparison.Ordinal) && path.EndsWith("].name", StringComparison.Ordinal);
+            Strings(behaviour, into, IsDriver(behaviour) ? Written : (Func<string, bool>)null);
         }
 
-        // Every string field of the object.
-        internal static void Strings(Object target, HashSet<string> into)
+        // leaveOut: by the field's path.
+        internal static void Strings(Object target, HashSet<string> into, Func<string, bool> leaveOut = null)
         {
             if (!target) return;
             using (var serialized = new SerializedObject(target))
             {
                 var iterator = serialized.GetIterator();
                 while (iterator.Next(true))
-                    if (iterator.propertyType == SerializedPropertyType.String && !string.IsNullOrEmpty(iterator.stringValue)) into.Add(iterator.stringValue);
+                    if (iterator.propertyType == SerializedPropertyType.String && !string.IsNullOrEmpty(iterator.stringValue) && leaveOut?.Invoke(iterator.propertyPath) != true)
+                        into.Add(iterator.stringValue);
             }
         }
 
-        // Strings of the menu and its submenus; false when a menu cannot be read.
+        // Submenus too; false when a menu cannot be read.
         private static bool MenuStrings(Object menu, HashSet<string> into, HashSet<Object> seen)
         {
             if (!seen.Add(menu)) return true;

@@ -4,20 +4,19 @@ using UnityEngine;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // UnlitWF UnToon family (whiteflare, "UnlitWF/.../WF_UnToon_*": plain, Mobile, Outline, OutlineOnly, PowerCap, TriShade,
-    // Transparent variants), audited 2026-11-16 on UnlitWF_Shader_20261101 (2.15.0; WF_UnToon, WF_UnToon_Function, _ShadowCaster,
-    // _Meta, _ClearBackground, _LineCanceller, WF_Common_BuiltinRP). Vertex input uv = TEXCOORD0, uv2 = TEXCOORD1.
-    //  - d.uv_main = uv0 * _MainTex_ST in the forward pass; the meta pass may read uv0 untransformed, so main-UV fields also
-    //    keep a raw uv0 path. Read there: _MainTex and _BumpMap (own samplers), and through the main sampler the emission map,
-    //    alpha mask, 2nd-texture mask, gradient and colour-change masks, AudioLink delay map, 2nd-normal mask, metallic and
-    //    roughness maps, matcap masks, lame mask, shade base/1st/2nd/3rd textures and shade mask, rim, backlight and rim-shadow
-    //    masks, overlay mask, distance-fade colour and outline colour. The outline mask is read there in the vertex stage
-    //    (level 0, own sampler).
-    //  - UV type selectors (0 = uv0, 1 = uv2) times own _ST: _BKT_BackTex, _TX2_MainTex (main sampler), _DetailNormalMap (own
-    //    sampler). _DSV_CtrlTex reads uv0 * own _ST, and in the shadow pass (where uv1 is already main-transformed) the composition;
-    //    the same composed path is kept for the back and 2nd textures. _OcclusionMap reads the main UV or uv2 (no own _ST).
-    // Lame texture, overlay texture, gradient maps, emission scroll gradient and matcaps use procedural, screen, view or lookup
-    // coordinates and are retained. Channels are kept and nothing is cropped. Tessellation and Custom variants are not covered.
+    // UnlitWF UnToon family (whiteflare, "UnlitWF/.../WF_UnToon_*": plain, Mobile, Outline, OutlineOnly, PowerCap, TriShade, Transparent variants),
+    // audited 2026-11-16 on UnlitWF_Shader_20261101 (2.15.0; WF_UnToon, WF_UnToon_Function, _ShadowCaster, _Meta, _ClearBackground, _LineCanceller,
+    // WF_Common_BuiltinRP). 2.14.0 has the same lookups (differs only in blend functions and light volumes). uv = TEXCOORD0, uv2 = TEXCOORD1.
+    // - d.uv_main = uv0 * _MainTex_ST in the forward pass; the meta pass may read uv0 untransformed, so main-UV fields also keep a raw uv0 path. Own
+    //   samplers: _MainTex, _BumpMap. Main sampler: emission map, alpha mask, 2nd-texture mask, gradient and colour-change masks, AudioLink delay
+    //   map, 2nd-normal mask, metallic and roughness maps, matcap masks, lame mask, shade base/1st/2nd/3rd textures and shade mask, rim, backlight
+    //   and rim-shadow masks, overlay mask, distance-fade colour, outline colour. Vertex stage (level 0, own sampler): outline mask. The shadow pass
+    //   applies _MainTex_ST in both stages and reads _MainTex and _AL_MaskTex at the result; matters to cutout and transparent entries only.
+    // - UV type selectors (0 = uv0, 1 = uv2) times own _ST: _BKT_BackTex, _TX2_MainTex (main sampler), _DetailNormalMap (own sampler). _DSV_CtrlTex
+    //   reads uv0 * own _ST, and in the shadow pass (uv1 already main-transformed) the composition; the same composed path is kept for the back and
+    //   2nd textures. _OcclusionMap reads the main UV or uv2 (no own _ST).
+    // Retained (procedural, screen, view or lookup coordinates): lame texture, overlay texture, gradient maps, emission scroll gradient, matcaps.
+    // Channels are kept, nothing is cropped. Tessellation and Custom variants are not covered.
     internal sealed class UnlitWFAdapter : ITextureSamplingAdapter
     {
         private const string Id = "unlitwf-untoon-2.15-v1";
@@ -40,11 +39,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (stale != null) return stale;
             string version = Version(material.shader);
             if (!IsSupportedVersion(version))
-                return Unsupported("UnlitWF 2.15 is audited; this shader's version label reads " + (version ?? "nothing") + ". Original retained.");
+                return Unsupported("UnlitWF 2.14 and 2.15 are audited; this shader's version label reads " + (version ?? "nothing") + ". Original retained.");
             var main = material.GetTexture("_MainTex");
             bool own = OwnSamplers.Contains(property);
             if (MainUv.Contains(property) || property.StartsWith("_HL_MaskTex", StringComparison.Ordinal))
-                return Result(property, own ? null : main, own, MainPath(material), Raw(0, "UnlitWF raw uv0 (meta)"));
+            {
+                var paths = new List<SamplingPath> { MainPath(material), Raw(0, "UnlitWF raw uv0 (meta)") };
+                if ((property == "_MainTex" || property == "_AL_MaskTex") && material.shader.name.IndexOf("Opaque", StringComparison.Ordinal) < 0 &&
+                    !(paths[0].Scale.Equals(Vector2.one) && paths[0].Offset.Equals(Vector2.zero)))
+                    paths.Add(Composed(material, "_MainTex"));
+                return Result(property, own ? null : main, own, paths.ToArray());
+            }
             switch (property)
             {
                 case "_BKT_BackTex": case "_TX2_MainTex": case "_DetailNormalMap":
@@ -107,7 +112,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return match.Success ? match.Groups[1].Value : null;
         }
 
-        internal static bool IsSupportedVersion(string version) => version != null && version.StartsWith("2.15.", StringComparison.Ordinal);
+        internal static bool IsSupportedVersion(string version) => version != null &&
+            (version.StartsWith("2.14.", StringComparison.Ordinal) || version.StartsWith("2.15.", StringComparison.Ordinal));
 
         private static SamplingDescription Unsupported(string reason) => ShaderAdapterRegistry.Unsupported(Id, reason);
     }

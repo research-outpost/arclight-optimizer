@@ -3,80 +3,65 @@ using System.Collections.Generic;
 using System.Linq;
 using UnityEditor;
 using UnityEngine;
-using UnityEngine.Animations;
 using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Small PhysBone and contact cleanups, each with no effect on what anyone sees or what any animator reads:
-    //  - A PhysBone's parameter is cleared when no animator reads (a condition, blend tree, state parameter, behaviour field,
-    //    Animator curve or menu control; ParameterCleaner.AnimatorReads) and no expression parameter is named after it (the
-    //    prefix itself or prefix_ followed by anything: _IsGrabbed, _IsPosed, _Angle, _Stretch, _Squish), and no other
-    //    component names it. Declaring the parameter is not reading it; the parameter cleaner removes such a declaration
-    //    afterwards. The values it would write reach nothing (OSC is limited to expression parameters, as the parameter cleaner
-    //    also assumes). With no parameter, the unobserved-PhysBone rules can then apply.
-    //  - A contact receiver goes when its parameter is empty or read by no animator, named by no expression parameter and no
-    //    other component, nothing references the receiver, and it writes no materials. A plain receiver does nothing but write
-    //    that parameter; a material contact (writeToMaterials) also drives its target renderers' materials, unread parameter
-    //    or not. Senders stay: other avatars read them. Both parameter verdicts stand down entirely while any Udon-named
-    //    component sits on the avatar (fail closed): an Udon program can read a parameter from its program asset, invisible here.
-    //  - Empty entries, entries repeating the one directly before, and colliders on objects that are never active leave
-    //    PhysBone collider lists. Back to back, the second push out of the same shape finds nothing to correct; a collider
-    //    whose object never activates never registers.
-    //  - Is Animated is turned off when nothing but the PhysBone itself moves any transform of its chain (root
-    //    included): no animation, humanoid mapping, constraint, physics body, Head Chop or other PhysBone. The pose
-    //    it would blend with never changes.
-    // Nothing changes when the avatar's animation cannot be read. Constraints are left alone: what Unity and VRChat
-    // constraints do with no weighted source is not proven here.
+    // Small PhysBone and contact cleanups with no effect on what anyone sees or any animator reads:
+    // - A contact receiver without a parameter, that nothing references and that writes no materials, has nowhere to put what it detects: it goes.
+    //   Senders stay: other avatars read them.
+    // - So does one whose parameter nothing on the avatar reads, and such a PhysBone parameter is cleared: neither the name nor the name with an
+    //   ending (_ProximitySpeed, _IsGrabbed...) is read by an animator, the menu or native face tracking (ParameterCleaner.Readers), is an expression
+    //   parameter or stands in a component that sends none itself. VRChat still sends them over OSC, expression parameter or not, so Keep Parameters
+    //   for OSC Apps keeps them. What a known app reads stays without it (OscApps).
+    // - Empty entries and colliders on never-active objects leave PhysBone collider lists: VRChat skips both. A repeated entry stays: every entry
+    //   pushes once, and one push seldom frees the bone completely.
+    // - Is Animated is turned off when nothing but the PhysBone itself moves any transform of its chain (root included): no animation, humanoid
+    //   mapping, constraint, physics body, Head Chop or other PhysBone. The pose it would blend with never changes.
+    // Nothing changes when the avatar's animation cannot be read. Constraints are left alone: what Unity and VRChat constraints do with no weighted
+    // source is not proven here.
     internal static class PhysicsCleaner
     {
-        internal sealed class Result { public int Parameters, Receivers, EmptyShapes, Colliders, NotAnimated, MergedColliders; }
+        internal sealed class Result { public int Receivers, Unread, Parameters, Colliders, NotAnimated, MergedColliders; }
 
-        internal static Result Run(AvatarAnalysis analysis, IEnumerable<string> animatorParameters, IEnumerable<string> expressionParameters)
+        // read: names something on the avatar reads; null keeps every contact and PhysBone that has a parameter.
+        internal static Result Run(AvatarAnalysis analysis, HashSet<string> read)
         {
             var result = new Result();
             if (!analysis.Complete) return result;
             var root = analysis.Root;
-            var declared = new HashSet<string>(animatorParameters.Concat(expressionParameters).Where(n => !string.IsNullOrEmpty(n)), StringComparer.Ordinal);
             var components = root.GetComponentsInChildren<Component>(true).Where(c => c && !(c is Transform)).ToList();
-            var strings = components.ToDictionary(c => c, c => { var set = new HashSet<string>(StringComparer.Ordinal); ParameterCleaner.Strings(c, set); return set; });
-            // Fail closed on Udon: an Udon program reads animator parameters from strings inside its program asset,
-            // which this component-string scan cannot see, so "nothing reads it" proves nothing while one is present.
-            bool udonReader = components.Any(c => (c.GetType().FullName ?? string.Empty).IndexOf("Udon", StringComparison.OrdinalIgnoreCase) >= 0);
-            bool NamedElsewhere(Component self, Func<string, bool> matches) =>
-                declared.Any(matches) || components.Any(c => c != self && strings[c].Any(matches));
 
             result.MergedColliders = MergeIdenticalColliders(components, analysis);
             if (result.MergedColliders > 0) components = components.Where(c => c).ToList();
 
-            foreach (var physBone in components.Where(c => c.GetType().Name == "VRCPhysBone" && !Exclusions.Excluded(c)))
+            if (read != null && ParameterCleaner.Declared(root) is List<string> declared) read.UnionWith(declared); else read = null;
+            // What sends values reads none, so two sending the same name do not keep each other.
+            if (read != null) foreach (var component in components.Where(c => ParameterCleaner.WrittenPrefix(c) == null)) ParameterCleaner.Strings(component, read);
+            bool Unread(string name)
+            {
+                bool Names(string n) => n != null && n.StartsWith(name, StringComparison.Ordinal) && (n.Length == name.Length || n[name.Length] == '_');
+                return read != null && !OscApps.Reads(name) && !read.Any(Names);
+            }
+
+            foreach (var physBone in analysis.PhysBones.All.Where(c => !Exclusions.Excluded(c)))
                 using (var serialized = new SerializedObject(physBone))
                 {
                     var parameter = serialized.FindProperty("parameter");
-                    if (!udonReader && !string.IsNullOrEmpty(parameter?.stringValue))
-                    {
-                        string prefix = parameter.stringValue;
-                        if (!NamedElsewhere(physBone, n => n == prefix || n.StartsWith(prefix + "_", StringComparison.Ordinal)))
-                        {
-                            parameter.stringValue = "";
-                            result.Parameters++;
-                        }
-                    }
+                    if (!string.IsNullOrEmpty(parameter?.stringValue) && Unread(parameter.stringValue)) { parameter.stringValue = ""; result.Parameters++; }
 
                     var colliders = serialized.FindProperty("colliders");
-                    if (colliders != null && colliders.isArray)
+                    // Clips name entries by number: where one does, none may go.
+                    if (colliders != null && colliders.isArray && !analysis.IsAnimated(physBone, p => p.StartsWith("colliders.", StringComparison.Ordinal)))
                     {
-                        // Only a repeat of the entry directly before goes: with another collider between them, a later
-                        // push out of the first can matter again if collisions are resolved in list order.
-                        Object previous = null;
                         for (int i = 0; i < colliders.arraySize; i++)
                         {
                             var entry = colliders.GetArrayElementAtIndex(i);
                             if (entry.propertyType != SerializedPropertyType.ObjectReference) break;
-                            // A collider on an object that is never active never registers, so it pushes nothing; its entry goes and the
-                            // object sweep can then remove it and the hidden objects above it.
-                            bool inert = entry.objectReferenceValue is Component listed && listed && !UnusedObjectRemover.CanBeActive(listed.gameObject, analysis);
-                            if (!inert && entry.objectReferenceValue && entry.objectReferenceValue != previous) { previous = entry.objectReferenceValue; continue; }
+                            // A collider on a never-active object never registers, so it pushes nothing; once its entry goes, the object sweep can
+                            // remove it and the hidden objects above it.
+                            bool inert = entry.objectReferenceValue is Component listed && listed && !analysis.CanBeActive(listed.gameObject);
+                            if (!inert && entry.objectReferenceValue) continue;
                             entry.objectReferenceValue = null; // Unity keeps the element when a set reference is cleared once.
                             colliders.DeleteArrayElementAtIndex(i--);
                             result.Colliders++;
@@ -85,7 +70,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 
                     var isAnimated = serialized.FindProperty("isAnimated");
                     if (isAnimated != null && isAnimated.boolValue && !analysis.IsAnimated(physBone, p => p == "isAnimated") &&
-                        !UnusedObjectRemover.PhysBoneRoot(physBone).GetComponentsInChildren<Transform>(true).Any(t => analysis.MovesLocallyBesides(t, physBone)) &&
+                        !analysis.PhysBones.Chain(physBone).Any(t => analysis.MovesLocallyBesides(t, physBone)) &&
                         !AncestorScaleChanges(physBone, root.transform, analysis))
                     {
                         isAnimated.boolValue = false;
@@ -94,67 +79,37 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     serialized.ApplyModifiedPropertiesWithoutUndo();
                 }
 
-            // A receiver whose shape encloses no volume can never be touched, so neither its parameter nor its material
-            // writes ever happen. radius and height are both read: a shape that uses only one of them keeps the other at 0,
-            // so requiring both to be non-positive stays conservative for every shape type.
             foreach (var receiver in components.Where(c => c.GetType().Name == "VRCContactReceiver" && !Exclusions.Excluded(c)))
-            {
-                if (analysis.IsAnimated(receiver) || !ProximityWithNoVolume(receiver) || analysis.ReferencesTo(receiver).Any(c => c != receiver)) continue;
-                Object.DestroyImmediate(receiver);
-                result.EmptyShapes++;
-            }
-            if (result.EmptyShapes > 0) components = components.Where(c => c).ToList();
-
-            foreach (var receiver in components.Where(c => !udonReader && c.GetType().Name == "VRCContactReceiver" && !Exclusions.Excluded(c)))
             {
                 string name; bool drivesMaterials;
                 using (var serialized = new SerializedObject(receiver))
                 {
                     name = serialized.FindProperty("parameter")?.stringValue;
-                    // A material contact drives its targets' materials directly: an unread parameter proves nothing about it.
+                    // Drives its targets' materials directly.
                     var writes = serialized.FindProperty("writeToMaterials");
                     drivesMaterials = writes != null && writes.propertyType == SerializedPropertyType.Boolean && writes.boolValue;
                 }
                 if (drivesMaterials || name == null || analysis.ReferencesTo(receiver).Any(c => c != receiver) || analysis.IsAnimated(receiver)) continue;
-                if (name.Length > 0 && NamedElsewhere(receiver, n => n == name)) continue;
+                bool empty = string.IsNullOrWhiteSpace(name);
+                if (!empty && !Unread(name)) continue;
                 Object.DestroyImmediate(receiver);
-                result.Receivers++;
+                if (empty) result.Receivers++; else result.Unread++;
             }
-            if (result.Receivers + result.Parameters + result.MergedColliders + result.Colliders > 0) analysis.RescanReferences();
             return result;
         }
 
-        // Whether a Proximity receiver's shape encloses nothing: both radius and height non-positive. Proximity is the only
-        // receiver type whose firing depends on that volume — Constant and OnEnter receivers test overlap, so a zero-radius
-        // one can still fire inside a sender's volume and is kept. The type is matched by its serialized name, and any field
-        // that cannot be read answers false (keep).
-        private static bool ProximityWithNoVolume(Component receiver)
-        {
-            using (var serialized = new SerializedObject(receiver))
-            {
-                var type = serialized.FindProperty("receiverType");
-                if (type == null || type.propertyType != SerializedPropertyType.Enum || type.enumValueIndex < 0 ||
-                    type.enumValueIndex >= type.enumNames.Length || type.enumNames[type.enumValueIndex] != "Proximity") return false;
-                var radius = serialized.FindProperty("radius");
-                var height = serialized.FindProperty("height");
-                if (radius == null || radius.propertyType != SerializedPropertyType.Float ||
-                    height == null || height.propertyType != SerializedPropertyType.Float) return false;
-                return radius.floatValue <= 0f && height.floatValue <= 0f;
-            }
-        }
-
-        // Two PhysBone colliders with the same settings on the same effective root (shape, size, offset, inside/bounds flags and
-        // enabled state, compared field by field) collide identically, so every PhysBone list entry for the second can name the
-        // first and the second goes. Only colliders that no animation touches, that nothing but PhysBones references, whose
-        // objects are active and can never be switched off (a collider collides only while its object is active), and that no
-        // PhysBone under an Exclude Objects list (its list stays as it is).
+        // PhysBone colliders with the same settings on the same effective root (shape, size, offset, inside/bounds flags and enabled state, compared
+        // field by field) collide identically: list entries for the second name the first, and the second goes. Only colliders no animation touches,
+        // nothing but PhysBones references, whose objects are active and can never be switched off (they collide only while active), no PhysBone
+        // under an Exclude Objects list names (its list stays), and with Global Collision off: with it on, each also pushes PhysBones that never list
+        // it.
         private static int MergeIdenticalColliders(List<Component> components, AvatarAnalysis analysis)
         {
-            var physBones = components.Where(c => c.GetType().Name == "VRCPhysBone").ToList();
+            var physBones = analysis.PhysBones.All.ToList();
             var listedByExcluded = new HashSet<Object>(physBones.Where(Exclusions.Excluded).SelectMany(analysis.ReferencesFrom));
             var colliders = components.Where(c => c.GetType().Name == "VRCPhysBoneCollider" && !Exclusions.Excluded(c) && !analysis.IsAnimated(c) &&
-                c.gameObject.activeInHierarchy && !analysis.ActivenessAnimated(c.gameObject) && !listedByExcluded.Contains(c) &&
-                analysis.ReferencesTo(c).All(r => r == c || r.GetType().Name == "VRCPhysBone")).ToList();
+                analysis.StartsActive(c.gameObject) && !analysis.ActivenessAnimated(c.gameObject) && !listedByExcluded.Contains(c) && !UnusedObjectRemover.GlobalCollision(c, analysis) &&
+                analysis.ReferencesTo(c).All(r => r == c || PhysBones.Is(r))).ToList();
             var replace = new Dictionary<Object, Component>();
             foreach (var group in colliders.GroupBy(Signature).Where(g => g.Count() > 1))
                 foreach (var duplicate in group.Skip(1)) replace[duplicate] = group.First();
@@ -175,7 +130,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return replace.Count;
         }
 
-        // Every serialized value of a collider, with its root resolved (an empty Root Transform means its own object).
+        // Every serialized value, with the root resolved (an empty Root Transform means its own object).
         internal static string Signature(Component collider)
         {
             var text = new System.Text.StringBuilder();
@@ -211,42 +166,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return text.ToString();
         }
 
-        // VRChat freezes some PhysBone values when it is enabled at scale 0 and the scale later grows (the bug Avatar
-        // Optimizer guards against); Is Animated stays on when any ancestor's scale can change: scale animation, a scale or
-        // parent constraint, or Head Chop.
-        // Checked from both the chain's root and the PhysBone's own object (they differ when Root Transform points elsewhere).
+        // VRChat freezes some PhysBone values when enabled at scale 0 and the scale later grows (the bug Avatar Optimizer guards against); Is
+        // Animated stays on when any ancestor's scale can change: scale animation, scale constraint, or Head Chop. Checked from the chain's root and
+        // the PhysBone's own object (they differ when Root Transform points elsewhere).
         private static bool AncestorScaleChanges(Component physBone, Transform root, AvatarAnalysis analysis)
         {
-            // Scale and parent constraints change the scale of their target: their own object, or a VRC constraint's Target Transform.
-            var scaled = new HashSet<Transform>();
-            foreach (var c in root.GetComponentsInChildren<Component>(true))
-            {
-                if (c is ScaleConstraint || c is ParentConstraint) scaled.Add(c.transform);
-                else if (c && (c.GetType().Name == "VRCScaleConstraint" || c.GetType().Name == "VRCParentConstraint"))
-                    using (var serialized = new SerializedObject(c))
-                        scaled.Add(serialized.FindProperty("TargetTransform")?.objectReferenceValue as Transform ?? c.transform);
-            }
-            foreach (var start in new[] { UnusedObjectRemover.PhysBoneRoot(physBone), physBone.transform })
+            var scaled = new HashSet<Transform>(root.GetComponentsInChildren<Component>(true).Where(Constraints.Scales).SelectMany(analysis.Targets));
+            foreach (var start in analysis.PhysBones.Roots(physBone).Append(physBone.transform))
                 for (var t = start; t; t = t == root ? null : t.parent)
                     if (scaled.Contains(t) || analysis.ScaleChanges(t) ||
                         analysis.IsAnimated(t, p => p.IndexOf("Scale", StringComparison.OrdinalIgnoreCase) >= 0)) return true;
             return false;
-        }
-
-        // Names in the avatar's expression parameters asset.
-        internal static IEnumerable<string> ExpressionParameters(GameObject root)
-        {
-            var descriptor = root.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().Name == "VRCAvatarDescriptor");
-            if (!descriptor) yield break;
-            Object parameters;
-            using (var serialized = new SerializedObject(descriptor)) parameters = serialized.FindProperty("expressionParameters")?.objectReferenceValue;
-            if (!parameters) yield break;
-            using (var serialized = new SerializedObject(parameters))
-            {
-                var array = serialized.FindProperty("parameters");
-                for (int i = 0; array != null && i < array.arraySize; i++)
-                    yield return array.GetArrayElementAtIndex(i).FindPropertyRelative("name")?.stringValue;
-            }
         }
     }
 }

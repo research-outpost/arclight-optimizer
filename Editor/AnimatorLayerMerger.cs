@@ -10,68 +10,65 @@ using Object = UnityEngine.Object;
 
 namespace ResearchOutpost.AvatarTextureOptimizer.Editor
 {
-    // Avatars built with MMD Support on, for the late hook's layer passes (the component is gone by then).
-    internal static class MmdLayerRequests
-    {
-        private static readonly LateBuildRequests Requested = new LateBuildRequests("mmd-layers");
-        internal static void BeginBuild() => Requested.BeginBuild();
-        internal static void Add(GameObject avatar) => Requested.Add(avatar);
-        internal static bool Take(GameObject avatar) => Requested.Take(avatar);
-    }
-
-    // Fewer animator layers with the same animated values. A layer that is nothing but one always-playing state is
-    // folded into a shared Direct blend tree layer (each such layer becomes a child weighted by a parameter that is
-    // always 1), then emptied layers are removed. A layer qualifies only when the result cannot differ:
-    //  - weight 1 in Override mode, no avatar mask, no IK pass, not synced to or from another layer, and no layer
-    //    control behaviour anywhere names its index (so its weight never changes);
-    //  - not the base layer (which always plays at weight 1 in Override mode), nor with MMD Support on one of the first
-    //    three FX layers (see MmdLayers);
-    //  - a single default state, Write Defaults on, no transitions, behaviours, child state machines, time parameter
-    //    or mirroring (a motion-time state whose time provably stays 0 is first given its frozen pose; FreezeMotionTime);
-    //  - every clip under it holds each float value constant and has no object curves (so playback time and speed
-    //    cannot matter); blend trees keep reading their own parameters;
-    //  - no layer between it and its merged layer animates any of its properties, so moving it up changes no priority;
-    //    a layer that would have to pass one hosts another merged layer where it stands (several merged layers).
-    // A toggle state machine folds the same way, as a 1D blend tree on its parameter, when it switches in the frame the
-    // parameter changes (a state machine with zero-duration transitions does; side-by-side tests play both frame by
-    // frame) and the parameter only ever holds whole values:
-    //  - the layer passes the checks above, except that it has several states and their transitions;
-    //  - every state plays one constant clip, and every clip animates the same properties (so Write Defaults cannot
-    //    matter);
-    //  - every transition goes straight to a state or to Exit (which re-enters through the Entry transitions, first
-    //    match wins, else the default state, in the same frame), with no exit time, zero duration, no mute or solo, and conditions
-    //    on one Bool or Int parameter, or on two (an AND of both, folded as a 1D tree on the first whose children are 1D
-    //    trees on the second);
-    //  - for every value (every pair of values with two parameters), every state reaches the same state with its first transition, and that
-    //    state stays (one transition per frame, so the machine always settles in the frame the value changes);
-    //  - the parameter is an expression parameter of the same type that no component names (contacts and PhysBones
-    //    write fractions), that no behaviour names except parameter drivers that Set a whole value (Add, Random and
-    //    Copy follow the animator type, which becomes Float), and that no condition tests with NotEqual or uses as a
-    //    mirror parameter in its controller.
-    // The parameter becomes Float in that controller (VRChat converts values between animator types) and its other
-    // conditions are rewritten to the matching Greater/Less tests. Emptied layers are removed only where no layer control's raw index
-    // would shift (RemoveOrEmpty); otherwise they stay as empty weight-0 layers.
-    // Synced layers: a synced layer and the layer it copies are never folded, emptied or removed, and a synced layer counts as
-    // writing its source's properties and its override motions' wherever it stands; the sweeps run over the other layers. NDMF
-    // keeps SyncedLayerIndex as a virtual layer index and maps it to the new position at commit, so removing other layers keeps
-    // the pairing. A synced layer whose source cannot be found leaves its whole controller alone.
-    // Before folding, layers that can do nothing are removed (or emptied) the same way: no behaviours, no animated
-    // animator parameters, not one of the layers kept in place above, not named by a layer control, and either
-    //  - every curve names an object or component the avatar does not have, or
-    //  - weight 0, animating only activeness, enabled flags and material properties, none of which another layer also
-    //    animates (a weight-0 layer still binds its properties, which with Write Defaults rewrites their defaults every
-    //    frame; that matters for anything something besides animation writes, such as bones PhysBones or constraints
-    //    move, blend shapes VRChat drives and audio a behaviour plays, so such layers stay).
+    // Fewer animator layers with the same animated values. A layer that is only one always-playing state becomes a child of a shared Direct blend
+    // tree layer, weighted by an always-1 parameter; emptied layers are then removed. Qualifies only when the result cannot differ:
+    // - weight 1 in Override mode, no avatar mask filtering any of its curves, no IK pass, not synced to or from another layer, no layer control
+    //   behaviour anywhere names its index (so its weight never changes);
+    // - not the base layer (always plays at weight 1 in Override mode), nor with MMD Support on one of the first three FX layers (see MmdLayers);
+    // - a single default state, Write Defaults on, no transitions, behaviours, child state machines, time parameter or mirroring (a motion-time state
+    //   whose time provably stays 0 first gets its frozen pose; FreezeMotionTime);
+    // - every clip holds each float value constant, no object curves (so playback time and speed cannot matter); blend trees keep reading their own
+    //   parameters;
+    // - no layer between it and its merged layer animates any of its properties, so moving up changes no priority (a layer playing VRChat's own poses
+    //   counts as animating every muscle); a layer that would have to pass one hosts another merged layer where it stands (several merged layers).
+    // A toggle state machine folds the same way, as a 1D blend tree on its parameter, when it switches in the frame the parameter changes
+    // (zero-duration transitions do; side-by-side tests play both frame by frame) and the parameter only ever holds whole values:
+    // - the checks above, except several states and their transitions;
+    // - every state plays one constant clip, all animating the same properties (so Write Defaults cannot matter; else see Filled);
+    // - every transition goes straight to a state or to Exit (re-enters through the Entry transitions, first match wins, else the default state, in
+    //   the same frame): no exit time, zero duration, no mute or solo, conditions on one Bool or Int parameter, or on two (an AND of both, folded as
+    //   a 1D tree on the first whose children are 1D trees on the second);
+    // - for every value (every pair with two parameters), every state reaches the same state with its first transition, and that state stays (one
+    //   transition per frame, so the machine always settles in the frame the value changes);
+    // - the parameter is an expression parameter of the same type that no component names (contacts and PhysBones write fractions), no behaviour
+    //   names except parameter drivers that Set a whole value (Add, Random and Copy follow the animator type, which becomes Float), no blending
+    //   transition tests with NotEqual (Retype splits it) and no state uses as a mirror parameter in its controller.
+    // The parameter becomes Float in that controller (VRChat converts between animator types); its other conditions become the matching Greater/Less
+    // tests. Emptied layers are removed only where no layer control's raw index would shift (RemoveOrEmpty); otherwise they stay as empty weight-0
+    // layers.
+    // Write Defaults: while an Override layer with weight plays a state with Write Defaults off and a motion, even an empty clip, nothing in its
+    // controller goes back to a default: what no layer writes keeps its last value. So where a layer can do that (Holds), a state that leaves a
+    // property out is not given the default, and where a state leaves one out (Relies), a layer that holds values all the time stays. A tree holds
+    // nothing while it plays no clip: without children, or Direct with every weight at 0. One stays too where a playable below the controller's own
+    // animates more than muscles, as a controller covers that while it holds values.
+    // All that can hold values stay where a layer can play at part weight, also while a layer control fades it: it mixes with what the layers below
+    // leave, which is its own last value while one of those holds it, so their places count. A layer a control switches off at once leaves its last
+    // value only where one holds it; same for the layers a dance world switches off (see MmdLayers). An additive layer adds to what the layers below
+    // leave, at any weight: where a layer below holds values and none below writes this one, it adds to its own last value every frame, so it counts
+    // like one at part weight.
+    // Not covered, as it changes nothing: the weight of a whole playable (VRCPlayableLayerControl): writing 50 over a default of 10 shows 30 at half
+    // weight and 10 at none, whether another layer of the controller holds values or not.
+    // The merged layer cannot hold values: a Direct tree without Write Defaults adds its values up every frame.
+    // Synced layers: a synced layer and its source are never folded, emptied or removed; a synced layer counts as writing its source's properties and
+    // its override motions' wherever it stands; the sweeps run over the other layers. NDMF keeps SyncedLayerIndex as a virtual layer index and maps
+    // it to the new position at commit, so removing other layers keeps the pairing. A synced layer whose source cannot be found leaves its whole
+    // controller alone.
+    // Before folding, layers that can do nothing are removed (or emptied) the same way: no behaviours, no animated animator parameters or muscles,
+    // not kept in place above, not named by a layer control, and either
+    // - every curve names an object or component the avatar does not have, or
+    // - weight 0, animating only what nothing sees written back, none of which another layer also animates. Unity writes the value stored at the
+    //   start back to everything a weight-0 layer binds, every frame, whatever Write Defaults is. That matters for anything something besides
+    //   animation writes (bones PhysBones or constraints move, blend shapes VRChat drives, audio a behaviour plays) and for material properties (see
+    //   Unseen), so such layers stay.
     internal static class AnimatorLayerMerger
     {
-        // MMD dance worlds switch off the first FX layers by position. With MMD Support on, this many keep their place and
-        // are never folded, hosted on, emptied or removed: a layer that moved into one of these positions would be switched
-        // off there too, and a merged layer would take every toggle in it along.
+        // MMD dance worlds switch off the first FX layers by position. With MMD Support on, this many stay in place and are never folded, hosted on,
+        // emptied or removed: a layer moved there would be switched off too, a merged one with every toggle in it.
         internal const int MmdLayers = 3;
 
-        // The always-1 weight parameter of this build's merged layers: "Arclight/AlwaysOne", with a number added when the avatar
-        // already names that anywhere (a parameter, a blend tree, a state, a behaviour, an animated Animator property, an expression parameter), so nothing else can
-        // write it and no authored tree can pass for a merged one (AnimationAnalysis.FoldedLayers). Null until Run picks it.
+        // Always-1 weight parameter of this build's merged layers: "Arclight/AlwaysOne", plus a number when the avatar already names that anywhere
+        // (parameter, blend tree, state, behaviour, animated Animator property, expression parameter), so nothing else can write it and no authored
+        // tree can pass for a merged one (DirectTrees). Null until Run picks it.
         internal static string AlwaysOne { get; private set; }
 
         internal static void NewBuild() => AlwaysOne = null;
@@ -82,119 +79,114 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             foreach (var (_, controller) in owned)
             {
                 named.UnionWith(controller.Parameters.Keys);
-                foreach (var node in controller.AllReachableNodes())
-                    if (node is VirtualBlendTree tree)
-                    {
-                        named.Add(tree.BlendParameter ?? ""); named.Add(tree.BlendParameterY ?? "");
-                        foreach (var child in tree.Children) named.Add(child.DirectBlendParameter ?? "");
-                    }
-                    else if (node is VirtualTransitionBase transition) foreach (var condition in transition.Conditions) named.Add(condition.parameter);
-                    else if (node is VirtualState state)
-                    {
-                        named.UnionWith(new[] { state.SpeedParameter, state.TimeParameter, state.CycleOffsetParameter, state.MirrorParameter }.Where(p => p != null));
-                        foreach (var behaviour in state.Behaviours) ParameterCleaner.Strings(behaviour, named);
-                    }
-                    else if (node is VirtualClip clip) named.UnionWith(clip.GetFloatCurveBindings().Where(b => b.type == typeof(Animator)).Select(b => b.propertyName));
-                    else if (node is VirtualStateMachine machine) foreach (var behaviour in machine.Behaviours) ParameterCleaner.Strings(behaviour, named);
-                foreach (var behaviour in controller.Layers.SelectMany(l => l.SyncedLayerBehaviourOverrides.Values.SelectMany(v => v))) ParameterCleaner.Strings(behaviour, named);
+                foreach (var node in controller.AllReachableNodes()) named.UnionWith(ParameterCleaner.Names(node));
+                foreach (var behaviour in AllBehaviours(controller)) ParameterCleaner.Strings(behaviour, named);
             }
             foreach (var owner in owned.Select(o => o.Owner).Where(o => o).Select(o => o.root).Distinct())
+            {
+                OtherControllers.Names(owner.gameObject, named);
                 foreach (var component in owner.GetComponentsInChildren<Component>(true).Where(c => c && !(c is Transform)))
                 {
                     ParameterCleaner.Strings(component, named);
-                    if (component.GetType().Name == "VRCAvatarDescriptor")
-                        using (var serialized = new SerializedObject(component))
-                            ParameterCleaner.Strings(serialized.FindProperty("expressionParameters")?.objectReferenceValue, named);
+                    if (Descriptor.Is(component)) ParameterCleaner.Strings(Descriptor.Parameters(component.gameObject), named);
                 }
+            }
             string name = "Arclight/AlwaysOne";
             for (int n = 2; named.Contains(name); n++) name = "Arclight/AlwaysOne " + n;
             return name;
         }
 
-        internal sealed class Result { public int Merged, Removed, Inert, Toggles, MergedClips, FrozenTime; public readonly Dictionary<string, List<string>> WhyNot = new Dictionary<string, List<string>>(); }
+        // Merged: layers that went into another (Hosts of them); MergedClips went into HostClips.
+        internal sealed class Result { public int Merged, Hosts, Removed, Inert, Toggles, MergedClips, HostClips, FrozenTime; public readonly Dictionary<string, List<string>> WhyNot = new Dictionary<string, List<string>>(); }
 
-        internal static Result Run(IEnumerable<VirtualAnimatorController> controllers) => Run(controllers.Select(c => ((Transform)null, c)));
-
-        // owner: the object the controller's paths start from (null skips the missing-object test).
-        // wholeValues: whether a parameter of this animator type is an expression parameter of the same type that no
-        // component names (see WholeValues); null converts no toggles.
-        // playables: each VRChat playable layer's controller and its playable name (FX, Action...), so layer controls from other
-        // playables can be renumbered when a layer below them goes; null keeps the layers below them (emptied instead).
-        // unwritten: whether nothing outside the animators writes a parameter (see Unwritten); null freezes no motion-time state.
-        // keepMmdLayers: keep the first FX layers in place (see MmdLayers); needs playables to know the FX controller.
+        // - owner: where the controller's paths start (null skips the missing-object test).
+        // - wholeValues: see WholeValues; null converts no toggles.
+        // - playables: each playable layer's controller and its name (FX, Action...), so layer controls from other playables can be renumbered when a
+        //   layer below them goes; null keeps the layers below them (emptied instead).
+        // - unwritten: see Unwritten; null freezes no motion-time state.
+        // - keepMmdLayers: keep the first FX layers in place (see MmdLayers); needs playables to know the FX controller.
+        // - root: the avatar, whose OtherControllers count too.
         internal static Result Run(IEnumerable<(Transform Owner, VirtualAnimatorController Controller)> controllers,
             Func<string, AnimatorControllerParameterType, bool> wholeValues = null, bool removeInert = true,
             IReadOnlyDictionary<VirtualAnimatorController, string> playables = null, Func<string, bool> unwritten = null,
-            bool keepMmdLayers = false)
+            bool keepMmdLayers = false, GameObject root = null)
         {
             var result = new Result();
             var owned = controllers.Where(c => c.Controller != null).ToList();
             var list = owned.Select(c => c.Controller).ToList();
             if (AlwaysOne == null) AlwaysOne = PickAlwaysOne(owned);
-            // Layer indices any layer control behaviour (from any controller) can change the weight of.
-            var controlled = new HashSet<int>();
+            // Layers whose weight a layer control behaviour (any controller) can change, and to what. Playable, Goal: null when unknown.
+            var aims = new List<(string Playable, int Layer, float? Goal, bool Fades)>();
+            bool Aim(SerializedObject control)
+            {
+                if (!(control.FindProperty("layer")?.intValue is int layer)) return false;
+                aims.Add((Named(control), layer, control.FindProperty("goalWeight")?.floatValue, control.FindProperty("blendDuration")?.floatValue != 0));
+                return true;
+            }
+            string PlayedAs(VirtualAnimatorController c) => c != null && playables != null && playables.TryGetValue(c, out string name) ? name : null;
             var controls = new List<StateMachineBehaviour>();
-            // NDMF rewrites a layer control that targets its own playable to the layer's virtual index; one from another
-            // playable keeps the position. Either form names the layer.
-            bool Controlled(VirtualLayer layer, int position) => controlled.Contains(position) || controlled.Contains(layer.VirtualLayerIndex);
+            // NDMF rewrites a layer control on its own playable to the layer's virtual index; one from another playable keeps the position. Either
+            // form names the layer.
+            IEnumerable<(string Playable, int Layer, float? Goal, bool Fades)> AimsAt(VirtualAnimatorController controller, VirtualLayer layer, int position) =>
+                aims.Where(a => (a.Layer == position || a.Layer == layer.VirtualLayerIndex) && (a.Playable == null || PlayedAs(controller) == null || a.Playable == PlayedAs(controller)));
             // Parameters a behaviour may write a fraction to, or reads in an unknown way.
             var behaviourNamed = new HashSet<string>(StringComparer.Ordinal);
-            // Synced layers keep their own state behaviours apart from the states they share.
-            foreach (var behaviour in list.SelectMany(c => c.AllReachableNodes()).SelectMany(Behaviours)
-                .Concat(list.SelectMany(c => c.Layers).SelectMany(l => l.SyncedLayerBehaviourOverrides.Values.SelectMany(v => v))))
+            foreach (var behaviour in list.SelectMany(AllBehaviours))
             {
-                if (!behaviour) continue;
                 if (behaviour.GetType().Name == "VRCAvatarParameterDriver")
                 {
                     if (!DriverWrites(behaviour, behaviourNamed)) wholeValues = null;
                     continue;
                 }
                 ParameterCleaner.Strings(behaviour, behaviourNamed);
-                // VRCPlayableLayerControl changes a whole playable's weight, which scales every layer alike; only per-layer control matters.
+                // VRCPlayableLayerControl scales every layer of a playable alike; only per-layer control matters.
                 if (behaviour.GetType().Name != "VRCAnimatorLayerControl") continue;
                 using (var serialized = new SerializedObject(behaviour))
                 {
-                    var layer = serialized.FindProperty("layer");
-                    if (layer == null) return result; // Unknown layer control: leave every controller alone.
-                    controlled.Add(layer.intValue);
+                    if (!Aim(serialized)) return result; // Unknown layer control: leave every controller alone.
                     controls.Add(behaviour);
                 }
             }
 
+            // These controls can name a layer by position too.
+            var others = root ? OtherControllers.Of(root) : new List<RuntimeAnimatorController>();
+            bool raised = false;
+            foreach (var behaviour in others.Select(OtherControllers.Base).Where(c => c).SelectMany(OtherControllers.Behaviours).Where(b => b.GetType().Name == "VRCAnimatorLayerControl"))
+                using (var serialized = new SerializedObject(behaviour))
+                {
+                    if (!Aim(serialized)) return result;
+                    raised = true;
+                }
+
             if (unwritten != null) result.FrozenTime = FreezeMotionTime(list, behaviourNamed, unwritten);
 
-            // Removing a layer shifts the positions of the layers above it. A control on the same playable holds NDMF's
-            // virtual index, which NDMF rewrites to the new position at commit; one from another playable holds a raw position,
-            // which nobody rewrites. So a layer can be removed only above every raw position a control names; below that it
-            // is emptied instead (an empty layer at weight 0 animates nothing).
-            // Layer controls that name another playable than their own controller's: (behaviour, playable named). Null when any
-            // control's own playable is unknown.
-            List<(StateMachineBehaviour Behaviour, string Playable)> rawControls = playables == null ? null : new List<(StateMachineBehaviour, string)>();
+            // Removing a layer shifts the positions above it. A control on the same playable holds NDMF's virtual index, rewritten at commit; one
+            // from another playable a raw position nobody rewrites. So remove only above every raw position a control names, else empty (an empty
+            // layer at weight 0 animates nothing).
+            // rawControls: layer controls naming another playable than their own controller's. Null when any control's own playable is unknown, or
+            // one is in a controller that cannot change.
+            List<(StateMachineBehaviour Behaviour, string Playable)> rawControls = playables == null || raised ? null : new List<(StateMachineBehaviour, string)>();
             if (rawControls != null)
                 foreach (var controller in list)
                 {
-                    var behaviours = controller.AllReachableNodes().SelectMany(Behaviours)
-                        .Concat(controller.Layers.SelectMany(l => l.SyncedLayerBehaviourOverrides.Values.SelectMany(v => v)))
-                        .Where(b => b && b.GetType().Name == "VRCAnimatorLayerControl").ToList();
+                    var behaviours = AllBehaviours(controller).Where(b => b.GetType().Name == "VRCAnimatorLayerControl").ToList();
                     if (behaviours.Count == 0) continue;
                     if (!playables.TryGetValue(controller, out string own)) { rawControls = null; break; }
                     foreach (var behaviour in behaviours)
                         using (var serialized = new SerializedObject(behaviour))
                         {
-                            var playable = serialized.FindProperty("playable");
-                            if (playable == null || playable.propertyType != SerializedPropertyType.Enum) { rawControls = null; break; }
-                            string named = playable.enumNames[playable.enumValueIndex];
+                            string named = Named(serialized);
+                            if (named == null) { rawControls = null; break; }
                             if (named != own) rawControls.Add((behaviour, named));
                         }
                     if (rawControls == null) break;
                 }
             var virtualIndices = new HashSet<int>(list.SelectMany(c => c.Layers).Select(l => l.VirtualLayerIndex));
-            int highestRaw = controlled.Where(v => !virtualIndices.Contains(v)).DefaultIfEmpty(-1).Max();
+            int highestRaw = aims.Select(a => a.Layer).Where(v => !virtualIndices.Contains(v)).DefaultIfEmpty(-1).Max();
             int RemoveOrEmpty(VirtualAnimatorController controller, ICollection<VirtualLayer> layers)
             {
                 var positions = controller.Layers.Select((l, i) => (l, i)).ToDictionary(p => p.l, p => p.i);
-                // With every raw control known (it names another playable than its own controller's), the controls that name this
-                // controller's playable are renumbered instead, and every emptied layer can go.
+                // With every raw control known, those naming this controller's playable are renumbered instead, and every emptied layer can go.
                 var targeting = playables != null && playables.TryGetValue(controller, out string own) && rawControls != null
                     ? rawControls.Where(r => r.Playable == own).ToList() : null;
                 var removable = targeting != null ? layers.ToList() : layers.Where(l => positions[l] > highestRaw).ToList();
@@ -208,23 +200,36 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                             index.intValue -= shift;
                             serialized.ApplyModifiedPropertiesWithoutUndo();
                         }
-                // Read every control again: renumbered positions can coincide with other controls' old ones.
+                // Renumbered positions can coincide with other controls' old ones: read every control again.
                 if (targeting != null && targeting.Count > 0)
                 {
-                    controlled.Clear();
+                    aims.Clear();
                     foreach (var control in controls)
-                        using (var serialized = new SerializedObject(control)) controlled.Add(serialized.FindProperty("layer").intValue);
+                        using (var serialized = new SerializedObject(control)) Aim(serialized);
                 }
                 foreach (var layer in layers.Except(removable)) Empty(layer);
                 if (removable.Count > 0) controller.RemoveLayers(removable.Contains);
                 return removable.Count;
             }
 
-            var allBindings = owned.SelectMany(c => c.Controller.Layers.Select(l => (c.Controller, Layer: l, Bindings: Bindings(l, c.Controller.Layers)))).ToList();
+            void Skip(VirtualLayer layer, string why)
+            {
+                result.WhyNot.At(why).Add(layer.Name);
+            }
+            var allBindings = owned.SelectMany(c => c.Controller.Layers.Select(l => (c.Owner, c.Controller, Layer: l, Bindings: Bindings(l, c.Controller.Layers)))).ToList();
+            if (others.Count > 0)
+                allBindings.Add((root.transform, null, null, new HashSet<EditorCurveBinding>(others.SelectMany(c => c.animationClips).Where(c => c).Distinct()
+                    .SelectMany(c => AnimationUtility.GetCurveBindings(c).Concat(AnimationUtility.GetObjectReferenceCurveBindings(c))).Select(Whole))));
+            var fixedWeights = new DirectTrees(root, list);
+            var doubles = Doubled((playables ?? new Dictionary<VirtualAnimatorController, string>()).Select(p => (p.Value, p.Key)).ToList(), fixedWeights.AlwaysOne);
+            // VRChat's playable stacking order. Sitting, T-pose and IK poses, and stations, can stand anywhere.
+            var order = new[] { "Base", "Additive", "Gesture", "Action", "FX" };
+            int Rank(VirtualAnimatorController c) => Array.IndexOf(order, PlayedAs(c));
+            bool MayPlayBelow(VirtualAnimatorController other, VirtualAnimatorController than) => Rank(other) < 0 || Rank(than) < 0 || Rank(other) < Rank(than);
             foreach (var (owner, controller) in owned)
             {
                 var layers = controller.Layers.ToList();
-                // Synced layers and the layers they copy stay as they are (class comment).
+                // Synced layers and their sources stay as they are (class comment).
                 var synced = new HashSet<VirtualLayer>();
                 foreach (var l in layers.Where(l => l.SyncedLayerIndex >= 0))
                 {
@@ -234,9 +239,39 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     synced.Add(source);
                 }
                 if (synced == null) continue;
-                // The lowest position a layer can be folded or removed from.
-                int firstFree = keepMmdLayers && playables != null && playables.TryGetValue(controller, out string playedAs) && playedAs == "FX" ? MmdLayers : 1;
+                // Lowest position a layer can be folded or removed from.
+                bool mmd = keepMmdLayers && playables != null && playables.TryGetValue(controller, out string playedAs) && playedAs == "FX";
+                int firstFree = mmd ? MmdLayers : 1;
+                bool Controlled(VirtualLayer l, int i) => AimsAt(controller, l, i).Any();
+                bool Weighted(VirtualLayer l, bool always)
+                {
+                    int i = layers.IndexOf(l);
+                    if (always && mmd && i < firstFree) return false; // A dance world switches these off.
+                    return i == 0 || (always ? l.DefaultWeight == 1 && !Controlled(l, i) : l.DefaultWeight != 0 || Controlled(l, i));
+                }
+                bool mixes = false, falls = false;
+                foreach (var (l, i) in layers.Select((l, i) => (l, i)).Skip(1)) // Base layer's weight does not count.
+                {
+                    var goals = AimsAt(controller, l, i).ToList();
+                    bool moves = goals.Any(a => a.Goal != l.DefaultWeight);
+                    mixes |= l.DefaultWeight > 0 && l.DefaultWeight < 1 || goals.Any(a => a.Goal == null || a.Goal > 0 && a.Goal < 1 || a.Fades && moves) ||
+                        l.BlendingMode == AnimatorLayerBlendingMode.Additive && (l.DefaultWeight != 0 || moves);
+                    falls |= moves && goals.Any(a => a.Goal == 0) || mmd && i < firstFree && l.DefaultWeight != 0;
+                }
+                bool holds = layers.Any(l => Holds(l, layers, false) && Weighted(l, false)), needed = holds && (mixes || falls || layers.Any(l => Weighted(l, false) && Relies(l, layers, fixedWeights.AlwaysOne)) ||
+                    allBindings.Any(o => o.Owner == owner && o.Controller != controller && MayPlayBelow(o.Controller, controller) && o.Bindings.Any(b => b.type != typeof(Animator) && Exists(owner, b))));
+                // Which of the layers that would go must stay for the values the avatar keeps.
+                List<VirtualLayer> Holding(ICollection<VirtualLayer> going)
+                {
+                    bool Always(VirtualLayer l) => Holds(l, layers, true) && Weighted(l, true);
+                    var sometimes = needed ? going.Where(l => Holds(l, layers, false) && Weighted(l, false)).ToList() : new List<VirtualLayer>();
+                    if (mixes) return sometimes;
+                    if (sometimes.Count == 0 || layers.Except(going).Any(Always)) return new List<VirtualLayer>();
+                    var one = sometimes.FirstOrDefault(Always);
+                    return one != null ? new List<VirtualLayer> { one } : sometimes;
+                }
                 var inert = layers.Where((l, i) => removeInert && i >= firstFree && !synced.Contains(l) && !Controlled(l, i) && Inert(l, owner, allBindings.Where(o => o.Layer != l).SelectMany(o => o.Bindings), owned.All(o => o.Owner == owner))).ToList();
+                foreach (var layer in Holding(inert)) inert.Remove(layer);
                 if (inert.Count > 0)
                 {
                     result.Inert += inert.Count;
@@ -244,7 +279,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     layers = controller.Layers.ToList();
                 }
 
-                // Parameters every use of which in this controller survives becoming Float.
+                // Parameters whose every use in this controller survives becoming Float.
                 var retypable = new HashSet<string>(StringComparer.Ordinal);
                 if (wholeValues != null)
                 {
@@ -253,58 +288,65 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         if (node is VirtualTransitionBase transition)
                         {
                             foreach (var condition in transition.Conditions)
-                                if (condition.mode == AnimatorConditionMode.NotEqual || condition.threshold != Mathf.Round(condition.threshold) &&
-                                    controller.Parameters.TryGetValue(condition.parameter, out var p) && p.type == AnimatorControllerParameterType.Int)
+                            {
+                                bool isInt = controller.Parameters.TryGetValue(condition.parameter, out var p) && p.type == AnimatorControllerParameterType.Int;
+                                if (isInt && condition.threshold != Mathf.Round(condition.threshold) ||
+                                    condition.mode == AnimatorConditionMode.NotEqual && (!isInt || transition is VirtualStateTransition blending && blending.Duration != 0))
                                     blocked.Add(condition.parameter);
+                            }
                         }
-                        else if (node is VirtualState state)
-                        {
-                            // Mirror needs a Bool. Speed, cycle offset and time act only on Float parameters, so a stale
-                            // reference to a Bool or Int parameter would wake up once it became Float.
-                            foreach (var name in new[] { state.MirrorParameter, state.SpeedParameter, state.CycleOffsetParameter, state.TimeParameter })
-                                if (name != null) blocked.Add(name);
-                        }
-                        else if (node is VirtualBlendTree blend)
-                        {
-                            blocked.Add(blend.BlendParameter ?? ""); blocked.Add(blend.BlendParameterY ?? "");
-                            foreach (var child in blend.Children) blocked.Add(child.DirectBlendParameter ?? "");
-                        }
-                        else if (node is VirtualClip clip)
-                            foreach (var binding in clip.GetFloatCurveBindings())
-                                if (binding.type == typeof(Animator)) blocked.Add(binding.propertyName);
+                        // Mirror needs a Bool. Speed, cycle offset and time act only on Float: a stale reference to a Bool or Int parameter would
+                        // wake up.
+                        else blocked.UnionWith(ParameterCleaner.Names(node));
                     foreach (var p in controller.Parameters.Values)
                         if ((p.type == AnimatorControllerParameterType.Bool || p.type == AnimatorControllerParameterType.Int) &&
                             !blocked.Contains(p.name) && wholeValues(p.name, p.type))
                             retypable.Add(p.name);
                 }
 
-                // Several merged layers: walking down from the top, a qualifying layer joins the first group none of whose
-                // blocked properties it animates, or hosts a new group where it stands. A group's blocked set holds every
-                // property animated between the current position and its host, members included, so a member only moves
-                // up past layers it shares no property with (the highest writer of every property stays the same), and the
-                // members of one Direct tree never sum the same property.
+                // Walking down from the top, a qualifying layer joins the first group none of whose blocked properties it animates, else hosts a new
+                // one where it stands. Blocked: every property animated from here up to the group's host, members included, so a member only passes
+                // layers it shares no property with (the highest writer of every property stays the same), and one Direct tree never sums a property
+                // twice.
                 var groups = new List<(List<(VirtualLayer Layer, VirtualMotion Motion, string Parameter)> Members, HashSet<EditorCurveBinding> Blocked)>();
                 for (int i = layers.Count - 1; i >= 0; i--)
                 {
                     var layer = layers[i];
                     var bindings = Bindings(layer, layers);
-                    if (synced.Contains(layer)) { if (!result.WhyNot.TryGetValue("synced to or from another layer", out var pair)) result.WhyNot["synced to or from another layer"] = pair = new List<string>(); pair.Add(layer.Name); }
-                    // The base layer always plays at weight 1 in Override mode; removing it would promote the next layer.
+                    if (synced.Contains(layer)) Skip(layer, "synced to or from another layer");
+                    // The base layer always plays at weight 1 in Override mode; removing it would promote the next.
                     else if (i > 0 && !Controlled(layer, i))
                     {
                         var motion = Mergeable(layer);
                         string parameter = null;
-                        if (motion == null && retypable.Count > 0) motion = Toggle(layer, controller, retypable, owner, out parameter);
-                        string why = motion == null ? WhyNotFolded(layer, retypable) : i < firstFree ? "MMD Support keeps the first three FX layers as they are" : null;
-                        if (why != null) { if (!result.WhyNot.TryGetValue(why, out var named)) result.WhyNot[why] = named = new List<string>(); named.Add(layer.Name); }
+                        // Whether something else than the default shows where this layer writes nothing: what a layer below writes, or the last
+                        // value.
+                        int at = i;
+                        bool ShowsThrough(EditorCurveBinding b) => holds || mmd && MmdDanced(b) ||
+                            allBindings.Any(o => (o.Controller == controller ? layers.IndexOf(o.Layer) < at : o.Owner == owner) && o.Bindings.Contains(b));
+                        bool Doubles(EditorCurveBinding b) => PlayedAs(controller) != null && AvatarAnalysis.ResolveSingle(owner, b.path) is Transform t && doubles(b, t.GetComponent<SkinnedMeshRenderer>());
+                        bool doubled = false;
+                        if (motion == null && retypable.Count > 0)
+                        {
+                            motion = Toggle(layer, controller, retypable, owner, b => ShowsThrough(b) || Doubles(b), out parameter);
+                            doubled = motion == null && Toggle(layer, controller, retypable, owner, ShowsThrough, out _) != null;
+                        }
+                        string why = doubled ? DoublingLost : motion == null ? WhyNotFolded(layer, retypable) : i < firstFree ? "MMD Support keeps the first three FX layers as they are" : null;
+                        if (why != null) Skip(layer, why);
                         else
                         {
-                            int g = groups.FindIndex(x => !bindings.Overlaps(x.Blocked));
+                            bool muscles = bindings.Any(b => b.type == typeof(Animator) && !controller.Parameters.ContainsKey(b.propertyName));
+                            int g = groups.FindIndex(x => !bindings.Overlaps(x.Blocked) && !(muscles && x.Blocked.Contains(OwnPose)));
                             if (g < 0) { groups.Add((new List<(VirtualLayer, VirtualMotion, string)>(), new HashSet<EditorCurveBinding>())); g = groups.Count - 1; }
                             groups[g].Members.Add((layer, motion, parameter));
                         }
                     }
                     foreach (var group in groups) group.Blocked.UnionWith(bindings);
+                }
+                foreach (var layer in Holding(groups.Where(g => g.Members.Count > 1).SelectMany(g => g.Members).Select(m => m.Layer).ToList()))
+                {
+                    foreach (var group in groups) group.Members.RemoveAll(m => m.Layer == layer);
+                    Skip(layer, "it keeps other toggles as they were last set" + (layers.SelectMany(States).Any(s => s.WriteDefaultValues) ? " (this avatar mixes Write Defaults on and off)" : ""));
                 }
                 foreach (var (members, _) in groups)
                 {
@@ -312,28 +354,29 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     var merge = Enumerable.Reverse(members).ToList(); // Lowest index first; the highest becomes the merged layer.
                     var tree = VirtualBlendTree.Create("Arclight merged layers");
                     tree.BlendType = BlendTreeType.Direct;
-                    // Plain clips become one child: every member is constant and animates its own properties, so at weight 1
-                    // one clip with all their curves writes the same values with fewer children to evaluate. Clips with
-                    // Animator curves (muscles, root motion, animator parameters) stay apart, as their clip settings matter.
+                    // Plain clips become one child: all constant, each animating its own properties, so at weight 1 one clip with all their curves
+                    // writes the same with fewer children to evaluate. Clips with Animator curves (muscles, root motion, animator parameters) stay
+                    // apart: their clip settings matter.
                     var motions = merge.Select(m => m.Motion).ToList();
                     var plain = motions.OfType<VirtualClip>().Where(c => !c.GetFloatCurveBindings().Any(b => b.type == typeof(Animator))).ToList();
                     if (plain.Count > 1)
                     {
                         var combined = VirtualClip.Create("Arclight merged clips");
                         foreach (var clip in plain)
-                            foreach (var binding in clip.GetFloatCurveBindings())
+                            foreach (var binding in Writable(clip))
                                 combined.SetFloatCurve(binding, clip.GetFloatCurve(binding));
                         motions[motions.IndexOf(plain[0])] = combined;
                         motions.RemoveAll(m => plain.Contains(m));
-                        result.MergedClips += plain.Count - 1;
+                        result.MergedClips += plain.Count;
+                        result.HostClips++;
                     }
                     tree.Children = motions.Select(m => new VirtualBlendTree.VirtualChildMotion { Motion = m, DirectBlendParameter = AlwaysOne, TimeScale = 1 })
                         .ToImmutableList();
                     var host = merge[merge.Count - 1].Layer;
                     Empty(host);
                     host.DefaultWeight = 1;
-                    // A masked member only folds when its clips hold nothing a mask filters, so the merged layer needs no mask; a
-                    // masked host keeping it would filter the other members' bone curves.
+                    // A masked member only folds when its clips hold nothing a mask filters, so no mask is needed; a masked host keeping its own
+                    // would filter the other members' bone curves.
                     host.AvatarMask = null;
                     var hostState = host.StateMachine.AddState("Arclight merged layers", tree);
                     hostState.WriteDefaultValues = true;
@@ -347,43 +390,46 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                             new AnimatorControllerParameter { name = AlwaysOne, type = AnimatorControllerParameterType.Float, defaultFloat = 1 });
                     var emptied = merge.Take(merge.Count - 1).Select(m => m.Layer).ToList();
                     result.Merged += emptied.Count;
+                    result.Hosts++;
                     result.Removed += RemoveOrEmpty(controller, emptied);
                 }
             }
             return result;
         }
 
-        // Motion-time states whose time parameter never changes play one frozen pose: the parameter must be a Float that every
-        // controller declaring it starts at 0, that nothing outside the animators writes (unwritten), and that nothing in any
-        // controller names except as a state's time parameter (no condition, blend tree, speed/offset/mirror parameter, animator
-        // curve or behaviour). Only the case proven without Unity's time mapping: normalized time 0 is clip time 0 for any
-        // looping and state speed, but speed 1, no cycle offset and no Loop Pose are still required, and the clip must hold only
-        // float curves on objects (no Animator curves, object curves or events) each starting with a key at time 0. Such a state
-        // plays its clip's first keys; it is given a clip of exactly those keys and no time parameter, so it can fold like any
-        // constant state. Other motion-time states (other start values, looped or scaled time) are left alone.
+        // Motion-time states whose time parameter never changes play one frozen pose. The parameter must be a Float every controller declaring it
+        // starts at 0, nothing outside the animators writes (unwritten), and nothing in any controller names except as a state's time parameter (no
+        // condition, blend tree, speed/offset/mirror parameter, animator curve or behaviour).
+        // Only the case proven without Unity's time mapping: normalized time 0 is clip time 0 for any looping and state speed, but still required:
+        // speed 1, no cycle offset, no Loop Pose, and only float curves on objects (no Animator curves, object curves or events), each with a key at
+        // time 0. The state gets a clip of exactly those first keys and no time parameter, and can fold like any constant state.
+        // Left alone: other start values, looped or scaled time; a state whose length a transition counts (the new clip is shorter); one a synced
+        // layer shares (the same parameter holds the synced layer's own clip).
         private static int FreezeMotionTime(List<VirtualAnimatorController> controllers, HashSet<string> behaviourNamed, Func<string, bool> unwritten)
         {
             var named = new HashSet<string>(behaviourNamed, StringComparer.Ordinal);
             // Every behaviour's strings, parameter drivers included (behaviourNamed holds only the fractions a driver writes).
-            foreach (var behaviour in controllers.SelectMany(c => c.AllReachableNodes()).SelectMany(Behaviours)
-                .Concat(controllers.SelectMany(c => c.Layers).SelectMany(l => l.SyncedLayerBehaviourOverrides.Values.SelectMany(v => v))))
-                if (behaviour) ParameterCleaner.Strings(behaviour, named);
+            foreach (var behaviour in controllers.SelectMany(AllBehaviours)) ParameterCleaner.Strings(behaviour, named);
             var timed = new List<VirtualState>();
             foreach (var node in controllers.SelectMany(c => c.AllReachableNodes()))
-                if (node is VirtualTransitionBase transition) named.UnionWith(transition.Conditions.Select(c => c.parameter));
-                else if (node is VirtualBlendTree tree)
-                {
-                    named.Add(tree.BlendParameter ?? ""); named.Add(tree.BlendParameterY ?? "");
-                    named.UnionWith(tree.Children.Select(c => c.DirectBlendParameter ?? ""));
-                }
-                else if (node is VirtualState state)
+                if (node is VirtualState state)
                 {
                     named.UnionWith(new[] { state.SpeedParameter, state.CycleOffsetParameter, state.MirrorParameter }.Where(p => p != null));
                     if (state.TimeParameter != null) timed.Add(state);
                 }
-                else if (node is VirtualClip clip) named.UnionWith(clip.GetFloatCurveBindings().Where(b => b.type == typeof(Animator)).Select(b => b.propertyName));
+                else named.UnionWith(ParameterCleaner.Names(node));
+            bool CountsLength(VirtualStateTransition t) => t.ExitTime != null || t.Duration != 0 && !t.HasFixedDuration;
+            var kept = new HashSet<VirtualState>();
+            foreach (var layers in controllers.Select(c => c.Layers.ToList()))
+                foreach (var layer in layers)
+                {
+                    var nodes = layer.AllReachableNodes().ToList();
+                    bool all = layers.Any(l => l.SyncedLayerIndex == layer.VirtualLayerIndex) || nodes.OfType<VirtualStateMachine>().Any(m => m.AnyStateTransitions.Any(CountsLength));
+                    kept.UnionWith(nodes.OfType<VirtualState>().Where(s => all || s.Transitions.Any(CountsLength)));
+                    kept.UnionWith(layer.SyncedLayerMotionOverrides.Keys);
+                }
             int frozen = 0;
-            foreach (var state in timed.Distinct())
+            foreach (var state in timed.Distinct().Where(s => !kept.Contains(s)))
             {
                 string time = state.TimeParameter;
                 var declared = controllers.Where(c => c.Parameters.ContainsKey(time)).Select(c => c.Parameters[time]).ToList();
@@ -391,7 +437,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     named.Contains(time) || !unwritten(time)) continue;
                 if (state.Speed != 1 || state.SpeedParameter != null || state.CycleOffset != 0 || state.CycleOffsetParameter != null || state.Mirror || state.MirrorParameter != null) continue;
                 if (!(state.Motion is VirtualClip clip) || clip.IsMarkerClip || clip.Settings.loopBlend || clip.GetObjectCurveBindings().Any()) continue;
-                var bindings = clip.GetFloatCurveBindings().ToList();
+                if (clip.AdditiveReferencePoseClip != null || clip.AdditiveReferencePoseTime != 0) continue; // An additive layer adds the difference to that pose.
+                var bindings = Writable(clip).ToList();
                 if (bindings.Count == 0 || bindings.Any(b => b.type == typeof(Animator) || clip.GetFloatCurve(b)?.keys is var keys && (keys == null || keys.Length == 0 || keys[0].time != 0))) continue;
                 var still = VirtualClip.Create(clip.Name);
                 foreach (var binding in bindings) still.SetFloatCurve(binding, new AnimationCurve(new Keyframe(0, clip.GetFloatCurve(binding).keys[0].value)));
@@ -413,8 +460,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             layer.DefaultWeight = 0;
         }
 
-        // Adds the parameters the driver may leave holding a fraction (anything but Set to a whole value);
-        // false when the driver cannot be read.
+        // Adds parameters the driver may leave holding a fraction (anything but Set to a whole value); false when unreadable.
         private static bool DriverWrites(StateMachineBehaviour driver, HashSet<string> into)
         {
             using (var serialized = new SerializedObject(driver))
@@ -434,7 +480,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return true;
         }
 
-        // Expression parameters (name to animator type) that no component on the avatar names.
+        // Expression parameters (name to animator type) no component on the avatar names.
         internal static Func<string, AnimatorControllerParameterType, bool> WholeValues(GameObject root)
         {
             if (!Externals(root, out var types, out var named, out var prefixes)) return null;
@@ -442,8 +488,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 !prefixes.Any(p => name.StartsWith(p, StringComparison.Ordinal));
         }
 
-        // Parameters nothing outside the animators writes: not an expression parameter (menus, OSC and sync write those), not one of
-        // VRChat's built-ins, and named by no component (contacts, PhysBones and their prefixed parameters). Null when unknown.
+        // Parameters nothing outside the animators writes: no expression parameter (menus, OSC and sync write those), no VRChat built-in, no output
+        // of its face tracking, named by no component (see WrittenPrefix). Null when unknown.
         internal static Func<string, bool> Unwritten(GameObject root)
         {
             if (!Externals(root, out var types, out var named, out var prefixes)) return null;
@@ -451,15 +497,13 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 !prefixes.Any(p => name.StartsWith(p, StringComparison.Ordinal));
         }
 
-        // The avatar's expression parameters (name to animator type), the strings its components name and its PhysBone parameter prefixes.
+        // types: expression parameters. named: names the components and face tracking use. prefixes: what the names of all other values components
+        // write start with.
         private static bool Externals(GameObject root, out Dictionary<string, AnimatorControllerParameterType> types, out HashSet<string> named, out List<string> prefixes)
         {
             types = null; named = null; prefixes = null;
-            var descriptor = root.GetComponents<Component>().FirstOrDefault(c => c && c.GetType().Name == "VRCAvatarDescriptor");
-            if (!descriptor) return false;
-            Object parameters;
-            using (var serialized = new SerializedObject(descriptor))
-                parameters = serialized.FindProperty("expressionParameters")?.objectReferenceValue;
+            var descriptor = Descriptor.Of(root);
+            var parameters = Descriptor.Parameters(root);
             if (!parameters) return false;
             types = new Dictionary<string, AnimatorControllerParameterType>(StringComparer.Ordinal);
             using (var serialized = new SerializedObject(parameters))
@@ -476,29 +520,27 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     types[name] = valueType == 0 ? AnimatorControllerParameterType.Int : valueType == 2 ? AnimatorControllerParameterType.Bool : AnimatorControllerParameterType.Float;
                 }
             }
-            named = new HashSet<string>(StringComparer.Ordinal);
+            named = ParameterCleaner.NativeForwardedParameters(descriptor);
             prefixes = new List<string>();
             foreach (var component in root.GetComponentsInChildren<Component>(true))
             {
                 if (!component || component == descriptor || component is Transform) continue;
-                if (component.GetType().Name == "VRCPhysBone")
-                    using (var serialized = new SerializedObject(component))
-                    {
-                        string prefix = serialized.FindProperty("parameter")?.stringValue;
-                        if (!string.IsNullOrEmpty(prefix)) prefixes.Add(prefix + "_");
-                    }
+                string prefix = ParameterCleaner.WrittenPrefix(component);
+                if (prefix != null) prefixes.Add(prefix);
                 ParameterCleaner.Strings(component, named);
             }
+            OtherControllers.Names(root, named);
             return true;
         }
 
-        // The toggle state machine as a 1D blend tree on its parameter when the layer qualifies (see above), else null.
+        // The toggle state machine as a 1D blend tree when the layer qualifies (see above), else null.
         // owner: where the clips' paths start; with it, Write Defaults toggle states may animate different properties (see Filled).
-        private static VirtualMotion Toggle(VirtualLayer layer, VirtualAnimatorController controller, HashSet<string> retypable, Transform owner, out string parameter)
+        private static VirtualMotion Toggle(VirtualLayer layer, VirtualAnimatorController controller, HashSet<string> retypable, Transform owner,
+            Func<EditorCurveBinding, bool> showsThrough, out string parameter)
         {
             parameter = null;
             var machine = layer.StateMachine;
-            if (machine == null || layer.AvatarMask != null || layer.BlendingMode != AnimatorLayerBlendingMode.Override || layer.DefaultWeight != 1 || layer.IKPass) return null;
+            if (machine == null || Masks(layer) || layer.BlendingMode != AnimatorLayerBlendingMode.Override || layer.DefaultWeight != 1 || layer.IKPass) return null;
             if (machine.States.Count < 2 || machine.StateMachines.Count != 0 || machine.Behaviours.Count != 0 ||
                 machine.StateMachineTransitions.Count != 0) return null;
             var states = machine.States.Select(s => s.State).ToList();
@@ -506,7 +548,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (states.Any(s => s == null || s.Behaviours.Count != 0 || s.TimeParameter != null || s.Mirror || s.MirrorParameter != null ||
                     !(s.Motion is VirtualClip clip && Constant(clip) || s.Motion == null && writeDefaults)) || !states.Contains(machine.DefaultState)) return null;
             var properties = new HashSet<EditorCurveBinding>(states.Where(s => s.Motion != null).SelectMany(s => ((VirtualClip)s.Motion).GetFloatCurveBindings()));
-            var filled = Filled(states, properties, writeDefaults ? owner : null);
+            var filled = Filled(states, properties, writeDefaults ? owner : null, showsThrough);
             if (filled == null) return null;
 
             var transitions = machine.AnyStateTransitions.Concat(states.SelectMany(s => s.Transitions)).ToList();
@@ -520,10 +562,10 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 // Unity ignores a transition with neither conditions nor exit time; Next would take it every frame.
                 if (t.Conditions.Count == 0) return null;
             }
-            // Entry transitions go straight to a state. One without conditions stays (how Unity orders it is untested).
+            // A layer with an entry transition without conditions stays (how Unity orders it is untested).
             if (machine.EntryTransitions.Any(t => t.Mute || t.Solo || t.IsExit || t.DestinationStateMachine != null || t.Conditions.Count == 0 ||
                     t.DestinationState == null || !states.Contains(t.DestinationState))) return null;
-            // One or two parameters (a toggle that tests two, such as an outfit part and its colour, is an AND of both).
+            // A toggle testing two (an outfit part and its colour) is an AND of both.
             var conditions = transitions.Cast<VirtualTransitionBase>().Concat(machine.EntryTransitions).SelectMany(t => t.Conditions).ToList();
             var names = conditions.Select(c => c.parameter).Distinct().ToList();
             if (names.Count < 1 || names.Count > 2) return null;
@@ -534,12 +576,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 bool isBool = declared.type == AnimatorControllerParameterType.Bool;
                 if (conditions.Where(c => c.parameter == names[p]).Any(c => isBool
                         ? c.mode != AnimatorConditionMode.If && c.mode != AnimatorConditionMode.IfNot
-                        : c.mode != AnimatorConditionMode.Equals && c.mode != AnimatorConditionMode.Greater && c.mode != AnimatorConditionMode.Less)) return null;
+                        : c.mode != AnimatorConditionMode.Equals && c.mode != AnimatorConditionMode.NotEqual && c.mode != AnimatorConditionMode.Greater && c.mode != AnimatorConditionMode.Less)) return null;
                 lasts[p] = isBool ? 1 : 255;
             }
 
-            // The state the machine settles in for each combination of values; it must be reached from every state in one
-            // transition, and stay.
+            // The state the machine settles in per combination of values; every state must reach it in one transition, and it must stay.
             int lastB = names.Count == 2 ? lasts[1] : 0;
             var settle = new VirtualState[lasts[0] + 1, lastB + 1];
             for (int a = 0; a <= lasts[0]; a++)
@@ -552,9 +593,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     settle[a, b] = target;
                 }
 
-            // The outer tree on the first parameter; with two, each run of equal rows is a tree on the second (or the state's
-            // clip when the row is one state). Only whole values occur, so a run needs a child at each end and nothing between
-            // runs is ever sampled.
+            // Outer tree on the first parameter; with two, each run of equal rows is a tree on the second (or the state's clip when the row is one
+            // state). Only whole values occur, so a run needs a child at each end and nothing between runs is ever sampled.
             VirtualMotion Run(string name, int last, Func<int, VirtualMotion> motionAt, Func<int, int, bool> same, string treeName)
             {
                 var tree = VirtualBlendTree.Create(treeName);
@@ -584,12 +624,11 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 : Run(names[0], lasts[0], Row, SameRow, layer.Name);
         }
 
-        // Each state's clip holding every property the layer animates. Where states animate the same properties, that is
-        // their own clip. Otherwise (owner given, Write Defaults on in every state) a state that leaves a property out
-        // writes the property's default, the value it held when the Animator bound; a constant curve at that value writes
-        // the same. Only activeness, enabled flags and blend shape weights, read from the build avatar; anything else
-        // returns null.
-        private static Dictionary<VirtualState, VirtualMotion> Filled(List<VirtualState> states, HashSet<EditorCurveBinding> properties, Transform owner)
+        // Each state's clip holding every property the layer animates; its own where states animate the same ones. Otherwise (owner given, Write
+        // Defaults on in every state) a left-out property shows what a lower layer or playable writes (showsThrough: the layer cannot fold), else its
+        // default, the value held when the Animator bound (same as a constant curve at it). Only activeness, enabled flags and blend shape weights,
+        // read from the build avatar; anything else returns null.
+        private static Dictionary<VirtualState, VirtualMotion> Filled(List<VirtualState> states, HashSet<EditorCurveBinding> properties, Transform owner, Func<EditorCurveBinding, bool> showsThrough)
         {
             var filled = new Dictionary<VirtualState, VirtualMotion>();
             foreach (var state in states)
@@ -600,7 +639,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 var clip = state.Motion == null ? VirtualClip.Create(state.Name) : ((VirtualClip)state.Motion).Clone();
                 foreach (var binding in properties.Where(p => !own.Contains(p)))
                 {
-                    var value = DefaultValue(owner, binding);
+                    var value = showsThrough(binding) ? null : DefaultValue(owner, binding);
                     if (value == null) return null;
                     clip.SetFloatCurve(binding, new AnimationCurve(new Keyframe(0, value.Value)));
                 }
@@ -609,13 +648,17 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return filled;
         }
 
+        // A face shape MMD dances animate, below the avatar's own animation.
+        internal static bool MmdDanced(EditorCurveBinding binding) => binding.path == "Body" && (binding.propertyName ?? "").StartsWith("blendShape.", StringComparison.Ordinal) &&
+            BlendShapeFreezer.MmdShapes.Contains(binding.propertyName.Substring("blendShape.".Length));
+
         private static float? DefaultValue(Transform owner, EditorCurveBinding binding)
         {
             var target = AvatarAnalysis.ResolveSingle(owner, binding.path);
             if (target == null) return null;
             string property = binding.propertyName ?? "";
             if (binding.type == typeof(GameObject)) return property == "m_IsActive" ? (target.gameObject.activeSelf ? 1 : 0) : (float?)null;
-            if (binding.type == null || !(target.GetComponent(binding.type) is Component component) || !component) return null;
+            if (!typeof(Component).IsAssignableFrom(binding.type) || !(target.GetComponent(binding.type) is Component component) || !component) return null;
             if (property == "m_Enabled")
                 return component is Behaviour b ? (b.enabled ? 1 : 0) : component is Renderer r ? (r.enabled ? 1 : 0) : component is Collider c ? (c.enabled ? 1 : 0) : (float?)null;
             if (component is SkinnedMeshRenderer skinned && skinned.sharedMesh && property.StartsWith("blendShape.", StringComparison.Ordinal))
@@ -626,9 +669,8 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return null;
         }
 
-        // The state after one frame at this value: Any State transitions first, then the state's own, first match wins. Exit
-        // re-enters through the first Entry transition that holds, else the default state. Null when Exit would re-enter the
-        // state it left (Unity would restart that state every frame; untested).
+        // State after one frame at this value: Any State transitions first, then the state's own, first match wins. Exit goes to the first Entry
+        // transition that holds, else the default state; null when that is the state it left (Unity would restart it every frame; untested).
         private static VirtualState Next(VirtualStateMachine machine, VirtualState from, Func<string, int> value)
         {
             foreach (var t in machine.AnyStateTransitions)
@@ -650,13 +692,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 case AnimatorConditionMode.If: return value != 0;
                 case AnimatorConditionMode.IfNot: return value == 0;
                 case AnimatorConditionMode.Equals: return value == condition.threshold;
+                case AnimatorConditionMode.NotEqual: return value != condition.threshold;
                 case AnimatorConditionMode.Greater: return value > condition.threshold;
                 case AnimatorConditionMode.Less: return value < condition.threshold;
                 default: return false;
             }
         }
 
-        // Makes the parameter Float in this controller and rewrites its conditions to the same tests on whole values.
+        // Parameter becomes Float in this controller; conditions become the same tests on whole values.
         private static void Retype(VirtualAnimatorController controller, string name)
         {
             var old = controller.Parameters[name];
@@ -665,11 +708,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 name = name, type = AnimatorControllerParameterType.Float,
                 defaultFloat = old.type == AnimatorControllerParameterType.Bool ? (old.defaultBool ? 1 : 0) : old.defaultInt,
             });
-            foreach (var transition in controller.AllReachableNodes().OfType<VirtualTransitionBase>().ToList())
+            // NotEqual has no Float form: the transition becomes one per gap between the values it refuses, in its place. At most one holds at a time
+            // and none blends (blocked above), so together they switch as the one did.
+            IEnumerable<T> Rewritten<T>(T transition) where T : VirtualTransitionBase
             {
-                if (!transition.Conditions.Any(c => c.parameter == name)) continue;
                 var conditions = ImmutableList.CreateBuilder<AnimatorCondition>();
-                foreach (var c in transition.Conditions)
+                foreach (var c in transition.Conditions.Where(c => c.parameter != name || c.mode != AnimatorConditionMode.NotEqual))
                 {
                     if (c.parameter != name) { conditions.Add(c); continue; }
                     switch (c.mode)
@@ -683,11 +727,37 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                         default: conditions.Add(c); break; // Greater and Less on whole values test the same.
                     }
                 }
-                transition.Conditions = conditions.ToImmutable();
+                var refused = transition.Conditions.Where(c => c.parameter == name && c.mode == AnimatorConditionMode.NotEqual).Select(c => c.threshold).Distinct().OrderBy(t => t).ToList();
+                for (int gap = 0; gap <= refused.Count; gap++)
+                {
+                    var part = gap == refused.Count ? transition : (T)transition.Clone();
+                    var own = conditions.ToImmutable();
+                    if (gap > 0) own = own.Add(new AnimatorCondition { parameter = name, mode = AnimatorConditionMode.Greater, threshold = refused[gap - 1] + .5f });
+                    if (gap < refused.Count) own = own.Add(new AnimatorCondition { parameter = name, mode = AnimatorConditionMode.Less, threshold = refused[gap] - .5f });
+                    part.Conditions = own;
+                    yield return part;
+                }
             }
+            ImmutableList<T> All<T>(ImmutableList<T> list) where T : VirtualTransitionBase =>
+                list.Any(t => t.Conditions.Any(c => c.parameter == name)) ? list.SelectMany(Rewritten).ToImmutableList() : list;
+            foreach (var node in controller.AllReachableNodes().ToList())
+                if (node is VirtualState state) state.Transitions = All(state.Transitions);
+                else if (node is VirtualStateMachine machine)
+                {
+                    machine.AnyStateTransitions = All(machine.AnyStateTransitions);
+                    machine.EntryTransitions = All(machine.EntryTransitions);
+                    machine.StateMachineTransitions = machine.StateMachineTransitions.ToImmutableDictionary(p => p.Key, p => All(p.Value));
+                }
         }
 
-        // A layer that cannot change any value (see above).
+        // Whether the object the curve names exists with the component.
+        private static bool Exists(Transform owner, EditorCurveBinding b) => !owner || AvatarAnalysis.Resolve(owner, b.path).Any(t => AvatarAnalysis.Drives(t, b.type));
+
+        // Playable whose layer the control changes; null when unreadable.
+        internal static string Named(SerializedObject control) => control.FindProperty("playable") is SerializedProperty playable && playable.propertyType == SerializedPropertyType.Enum &&
+            playable.enumValueIndex >= 0 && playable.enumValueIndex < playable.enumNames.Length ? playable.enumNames[playable.enumValueIndex] : null;
+
+        // Cannot change any value (see above).
         // shareOwner: every controller's paths start from the same object, so equal bindings mean the same property.
         private static bool Inert(VirtualLayer layer, Transform owner, IEnumerable<EditorCurveBinding> others, bool shareOwner)
         {
@@ -696,49 +766,39 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             if (nodes.SelectMany(Behaviours).Any()) return false;
             var bindings = Bindings(layer);
             if (bindings.Any(b => b.type == typeof(Animator))) return false;
-            if (owner && bindings.Count > 0 && bindings.All(b => !AvatarAnalysis.Resolve(owner, b.path).Any(t =>
-                    b.type == typeof(GameObject) || b.type == typeof(Transform) || b.type != null && t.GetComponent(b.type)))) return true;
-            // Only properties nothing but animation writes: activeness, enabled flags and material properties. Transforms, blend
-            // shapes VRChat drives and audio properties a behaviour sets would lose their per-frame default rewrite.
-            // A weight-0 layer whose states write defaults still rewrites the defaults of everything it binds (Unity
-            // evaluates non-synced state machines every frame), so a material-binding layer needs write defaults off too.
-            bool writesDefaults = nodes.OfType<VirtualState>().Any(s => s != null && s.WriteDefaultValues);
-            if (bindings.Any(b => (b.propertyName ?? "").StartsWith("material.", StringComparison.Ordinal)) && writesDefaults) return false;
-            if (!shareOwner || layer.DefaultWeight != 0 || bindings.Overlaps(others)) return false;
-            // With Write Defaults off a weight-0 layer contributes nothing, whatever it binds: no value, no default
-            // rewrite. With them on, only the properties whose default rewrite is the authored value can go.
-            if (!writesDefaults) return true;
-            return bindings.All(b => b.type == typeof(GameObject) && b.propertyName == "m_IsActive" ||
-                b.propertyName == "m_Enabled" || (b.propertyName ?? "").StartsWith("material.", StringComparison.Ordinal));
+            if (owner && bindings.Count > 0 && !bindings.Any(b => Exists(owner, b))) return true;
+            return shareOwner && layer.DefaultWeight == 0 && !bindings.Overlaps(others) && bindings.All(Unseen);
         }
 
-        // Late stage (committed controllers after d4rk/VRCFury): removes a never-raised weight-0 layer whose states all
-        // have Write Defaults off and carry no behaviour. Conservative: one Layer Control in any controller the avatar
-        // carries (an owned one or a source asset), or any synced layer in the controller, skips the whole removal so
-        // it cannot renumber a layer a control names or a copy. mmdController: the FX controller when MMD Support is on
-        // (its first layers stay, see MmdLayers), else null.
+        // Whether the avatar looks the same without a weight-0 layer that animates this. It writes the stored value back; only activeness and enabled
+        // flags are sure to have it anyway, as nothing but animation changes those. A material property is written for all of a renderer's materials
+        // with the first one's value, and even on one material HDR or Gamma properties then show another value than the material's.
+        internal static bool Unseen(EditorCurveBinding binding) =>
+            binding.type == typeof(GameObject) && binding.propertyName == "m_IsActive" || binding.type != typeof(Animator) && binding.propertyName == "m_Enabled";
+
+        internal static bool Unseen(Motion motion) => motion is BlendTree tree ? tree.children.All(c => Unseen(c.motion)) :
+            !(motion is AnimationClip clip) || AnimationUtility.GetCurveBindings(clip).Concat(AnimationUtility.GetObjectReferenceCurveBindings(clip)).All(Unseen);
+
+        // Late stage (committed controllers after d4rk/VRCFury): removes a never-raised weight-0 layer whose states all have Write Defaults off, no
+        // behaviour and animate only what nothing sees written back (see Unseen; a menu cannot set a parameter a curve holds either, whatever the
+        // layer's weight). Conservative: one Layer Control or synced layer (keeps behaviours of its own) in any controller the avatar carries, owned
+        // or source asset, skips it all, so no layer a control names and no copy is renumbered.
+        // mmdController: the FX controller with MMD Support on (its first layers stay, see MmdLayers), else null.
         internal static int RemoveInertWeightZeroCommitted(IEnumerable<AnimatorController> controllers, IEnumerable<AnimatorController> everyController = null,
             AnimatorController mmdController = null)
         {
             var list = controllers.Where(c => c && BuildOwnership.IsBuildOwned(c)).Distinct().ToList();
             if (list.Count == 0) return 0;
-            IEnumerable<StateMachineBehaviour> Behaviours(AnimatorStateMachine machine)
-            {
-                if (machine == null) yield break;
-                foreach (var behaviour in machine.behaviours) yield return behaviour;
-                foreach (var child in machine.states) foreach (var behaviour in child.state.behaviours) yield return behaviour;
-                foreach (var sub in machine.stateMachines) foreach (var behaviour in Behaviours(sub.stateMachine)) yield return behaviour;
-            }
-            // Every controller the avatar carries, not only the ones being edited: a Layer Control in a source-asset
-            // controller can raise a layer in an owned one, and removing a layer renumbers everything after it.
-            if ((everyController ?? list).Where(c => c).Distinct()
-                .SelectMany(c => c.layers).Where(l => l.stateMachine).SelectMany(l => Behaviours(l.stateMachine))
-                .Any(b => b && b.GetType().Name == "VRCAnimatorLayerControl")) return 0;
+            IEnumerable<StateMachineBehaviour> Behaviours(AnimatorStateMachine machine) =>
+                ControllerWalk.Machines(machine).SelectMany(m => m.behaviours).Concat(ControllerWalk.States(machine).SelectMany(s => s.Item2.behaviours));
+            // Not only the edited ones: a Layer Control in a source-asset controller can raise a layer in an owned one, and removing a layer
+            // renumbers everything after it.
+            if ((everyController ?? list).Where(c => c).Distinct().SelectMany(c => c.layers)
+                .Any(l => l.syncedLayerIndex >= 0 || Behaviours(l.stateMachine).Any(b => b && b.GetType().Name == "VRCAnimatorLayerControl"))) return 0;
             int removed = 0;
             foreach (var controller in list)
             {
                 var layers = controller.layers;
-                if (layers.Any(l => l.syncedLayerIndex >= 0)) continue;
                 int here = 0;
                 for (int i = layers.Length - 1; i >= (controller == mmdController ? MmdLayers : 1); i--)
                 {
@@ -746,7 +806,7 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                     if (layer.defaultWeight != 0 || layer.stateMachine == null) continue;
                     if (layer.stateMachine.stateMachines.Length > 0) continue; // nested machines: leave it
                     if (Behaviours(layer.stateMachine).Any()) continue;
-                    if (layer.stateMachine.states.Any(s => s.state == null || s.state.writeDefaultValues)) continue;
+                    if (layer.stateMachine.states.Any(s => s.state == null || s.state.writeDefaultValues || !Unseen(s.state.motion))) continue;
                     controller.RemoveLayer(i);
                     removed++;
                     here++;
@@ -759,32 +819,36 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         private static IEnumerable<StateMachineBehaviour> Behaviours(VirtualNode node) =>
             node is VirtualState state ? state.Behaviours : node is VirtualStateMachine machine ? machine.Behaviours : Enumerable.Empty<StateMachineBehaviour>();
 
-        // The layer's one motion when the layer qualifies (see above), else null.
+        // Synced layers keep state behaviours of their own apart from the shared states.
+        internal static IEnumerable<StateMachineBehaviour> AllBehaviours(VirtualAnimatorController controller) =>
+            controller.AllReachableNodes().SelectMany(Behaviours).Concat(controller.Layers.SelectMany(l => l.SyncedLayerBehaviourOverrides.Values.SelectMany(v => v))).Where(b => b);
+
+        // The layer's one motion when it qualifies (see above), else null.
         private static VirtualMotion Mergeable(VirtualLayer layer)
         {
             var machine = layer.StateMachine;
-            if (machine == null || layer.BlendingMode != AnimatorLayerBlendingMode.Override || layer.DefaultWeight != 1 || layer.IKPass) return null;
+            if (machine == null || Masks(layer) || layer.BlendingMode != AnimatorLayerBlendingMode.Override || layer.DefaultWeight != 1 || layer.IKPass) return null;
             if (machine.States.Count != 1 || machine.StateMachines.Count != 0 || machine.Behaviours.Count != 0 ||
                 machine.AnyStateTransitions.Count != 0 || machine.EntryTransitions.Count != 0 || machine.StateMachineTransitions.Count != 0) return null;
             var state = machine.States[0].State;
-            // Write Defaults off is the same here: one state playing constant clips writes their values every frame either way, which
-            // is what the folded child does. Only for a single clip (Write Defaults off changes how a blend tree mixes).
+            // Write Defaults off is the same here: one state playing constant clips writes their values every frame either way, as the folded child
+            // does. Only for a single clip (it changes how a blend tree mixes).
             if (state == null || machine.DefaultState != state || !state.WriteDefaultValues && !(state.Motion is VirtualClip) || state.Behaviours.Count != 0 ||
                 state.Transitions.Count != 0 || state.TimeParameter != null || state.Mirror || state.MirrorParameter != null || state.Motion == null) return null;
             if (state.Motion.AllReachableNodes().OfType<VirtualClip>().Any(c => !Constant(c))) return null;
             if (state.Motion.AllReachableNodes().OfType<VirtualBlendTree>().Any(t => t.BlendType == BlendTreeType.Direct && t.NormalizedBlendValues)) return null;
-            // An avatar mask filters only Transform and humanoid (Animator) curves; with none of those it changes nothing (MaskFilteringTests).
-            if (layer.AvatarMask != null && state.Motion.AllReachableNodes().OfType<VirtualClip>()
-                    .Any(c => c.GetFloatCurveBindings().Concat(c.GetObjectCurveBindings()).Any(b => b.type == typeof(Transform) || b.type == typeof(Animator)))) return null;
             return state.Motion;
         }
 
-        // The first rule a layer that did not fold breaks, for the report (each is a condition of Mergeable or Toggle).
+        // An avatar mask filters only Transform and humanoid (Animator) curves.
+        private static bool Masks(VirtualLayer layer) => layer.AvatarMask != null && Bindings(layer).Any(b => b.type == typeof(Transform) || b.type == typeof(Animator));
+
+        // First broken rule, for the report (each is a condition of Mergeable or Toggle).
         private static string WhyNotFolded(VirtualLayer layer, HashSet<string> retypable)
         {
             var machine = layer.StateMachine;
             if (machine == null) return "no state machine";
-            if (layer.AvatarMask != null || layer.BlendingMode != AnimatorLayerBlendingMode.Override || layer.DefaultWeight != 1 || layer.IKPass)
+            if (Masks(layer) || layer.BlendingMode != AnimatorLayerBlendingMode.Override || layer.DefaultWeight != 1 || layer.IKPass)
                 return "an avatar mask, additive blending, a weight below 1 or an IK pass";
             var states = machine.States.Select(s => s.State).Where(s => s != null).ToList();
             if (machine.StateMachines.Count != 0 || machine.Behaviours.Count != 0 || states.Any(s => s.Behaviours.Count != 0))
@@ -796,11 +860,69 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
                 return "a clip that changes over time (an animation, not a toggle)";
             var names = transitions.SelectMany(t => t.Conditions).Select(c => c.parameter).Distinct().ToList();
             if (names.Count > 2) return "transitions on more than two parameters";
-            if (names.Any(n => !retypable.Contains(n))) return "a parameter that can hold fractions or that something else writes";
+            if (names.Any(n => !retypable.Contains(n))) return "a parameter that can hold fractions, that something else writes or reads, or that a blending transition tests with Not Equal";
             return "other conditions (Write Defaults, mirroring, time parameters, or states that take more than one transition)";
         }
 
-        // Every curve holds one value for all time.
+        // Whether it keeps what no layer writes at its last value: in some state, or (always) whatever it plays (see Write Defaults above).
+        private static bool Holds(VirtualLayer layer, List<VirtualLayer> layers, bool always)
+        {
+            if (layer.BlendingMode != AnimatorLayerBlendingMode.Override) return false;
+            var states = States(layer.SyncedLayerIndex < 0 ? layer : layers.FirstOrDefault(l => l.VirtualLayerIndex == layer.SyncedLayerIndex));
+            bool Plays(VirtualMotion motion) => motion is VirtualClip ||
+                motion is VirtualBlendTree tree && tree.BlendType != BlendTreeType.Direct && tree.Children.Count > 0 && tree.Children.All(c => Plays(c.Motion));
+            return always ? layer.SyncedLayerIndex < 0 && states.Count > 0 && states.All(s => !s.WriteDefaultValues && Plays(s.Motion)) :
+                states.Any(s => !s.WriteDefaultValues && (s.Motion != null || layer.SyncedLayerMotionOverrides.ContainsKey(s)));
+        }
+
+        internal const string DoublingLost = "VRChat shows a blend shape it animates at twice its starting value, and merging would change that";
+
+        // Whether a blend shape can show at twice its starting value while no layer writes it: Unity does that while a state with Write Defaults off
+        // and a motion plays in the Additive playable, as in VRChat's own, and none in Gesture or FX. VRChat's own Gesture always plays one. Weights
+        // of 0, below it or from the shape's last frame on look the same doubled.
+        // fxHolds: false asks as if every state of FX had Write Defaults on.
+        internal static Func<EditorCurveBinding, SkinnedMeshRenderer, bool> Doubled(List<(string Name, VirtualAnimatorController Controller)> playables, Func<string, bool> alwaysOne, bool fxHolds = true)
+        {
+            var layers = playables.ToDictionary(p => p.Name, p => p.Controller.Layers.ToList());
+            var controlled = new HashSet<string>();
+            foreach (var control in playables.SelectMany(p => AllBehaviours(p.Controller)).Where(b => b.GetType().Name == "VRCAnimatorLayerControl"))
+                using (var serialized = new SerializedObject(control)) controlled.Add(Named(serialized) ?? "");
+            // Layers that always play in full.
+            IEnumerable<VirtualLayer> Full(string name) => !layers.TryGetValue(name, out var all) ? Enumerable.Empty<VirtualLayer>() :
+                all.Where((l, i) => i == 0 || l.DefaultWeight == 1 && !controlled.Contains(name) && !controlled.Contains(""));
+            if (!layers.TryGetValue("Additive", out var additive) || !additive.SelectMany(States).Any(s => !s.WriteDefaultValues && s.Motion != null) ||
+                new[] { "Gesture", "FX" }.Any(name => (fxHolds || name != "FX") && Full(name).Any(l => Holds(l, layers[name], true)))) return (b, skin) => false;
+            var written = new HashSet<EditorCurveBinding>(Full("FX").Where(l => l.BlendingMode == AnimatorLayerBlendingMode.Override && States(l).Count > 0)
+                .SelectMany(l => States(l).Select(s => AlwaysWritten(s.Motion, alwaysOne)).Aggregate((a, b) => { a.IntersectWith(b); return a; })));
+            return (b, skin) =>
+            {
+                if (!skin || !skin.sharedMesh || !(b.propertyName ?? "").StartsWith("blendShape.", StringComparison.Ordinal) || written.Contains(b)) return false;
+                int shape = skin.sharedMesh.GetBlendShapeIndex(b.propertyName.Substring("blendShape.".Length));
+                float weight = shape < 0 ? 0 : skin.GetBlendShapeWeight(shape);
+                return weight > 0 && weight < skin.sharedMesh.GetBlendShapeFrameWeight(shape, skin.sharedMesh.GetBlendShapeFrameCount(shape) - 1);
+            };
+        }
+
+        // Whether a state with Write Defaults on can leave out something the layer animates.
+        private static bool Relies(VirtualLayer layer, List<VirtualLayer> layers, Func<string, bool> alwaysOne)
+        {
+            var bindings = Bindings(layer, layers);
+            return bindings.Count > 0 && (layer.SyncedLayerIndex >= 0 || States(layer).Any(s => s.WriteDefaultValues && !bindings.IsSubsetOf(AlwaysWritten(s.Motion, alwaysOne))));
+        }
+
+        // What a motion writes at any parameter values. A Direct tree's child can stand at 0 unless its weight is always 1.
+        internal static HashSet<EditorCurveBinding> AlwaysWritten(VirtualMotion motion, Func<string, bool> alwaysOne)
+        {
+            if (motion is VirtualClip clip) return new HashSet<EditorCurveBinding>(Bindings(clip));
+            if (!(motion is VirtualBlendTree tree) || tree.Children.Count == 0) return new HashSet<EditorCurveBinding>();
+            if (tree.BlendType == BlendTreeType.Direct)
+                return new HashSet<EditorCurveBinding>(tree.Children.Where(c => DirectTrees.IsSum(tree) && alwaysOne(c.DirectBlendParameter)).SelectMany(c => AlwaysWritten(c.Motion, alwaysOne)));
+            return tree.Children.Select(c => AlwaysWritten(c.Motion, alwaysOne)).Aggregate((a, b) => { a.IntersectWith(b); return a; });
+        }
+
+        internal static List<VirtualState> States(VirtualLayer layer) =>
+            layer?.StateMachine == null ? new List<VirtualState>() : layer.StateMachine.AllReachableNodes().OfType<VirtualState>().ToList();
+
         private static bool Constant(VirtualClip clip)
         {
             if (clip.IsMarkerClip) return false;
@@ -812,18 +934,14 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
             return !clip.GetObjectCurveBindings().Any();
         }
 
-        // What a layer writes: a synced layer plays its source's states, each with its own motion where it overrides one.
-        private static HashSet<EditorCurveBinding> Bindings(VirtualLayer layer, IEnumerable<VirtualLayer> siblings)
+        // A synced layer plays its source's states, each with its own motion where it overrides one.
+        internal static HashSet<EditorCurveBinding> Bindings(VirtualLayer layer, IEnumerable<VirtualLayer> siblings)
         {
             var set = Bindings(layer);
             if (layer.SyncedLayerIndex < 0) return set;
             var source = siblings.FirstOrDefault(s => s.VirtualLayerIndex == layer.SyncedLayerIndex);
             if (source != null) set.UnionWith(Bindings(source));
-            foreach (var clip in layer.SyncedLayerMotionOverrides.Values.Where(m => m != null).SelectMany(m => m.AllReachableNodes()).OfType<VirtualClip>())
-            {
-                set.UnionWith(clip.GetFloatCurveBindings().Select(Whole));
-                set.UnionWith(clip.GetObjectCurveBindings());
-            }
+            foreach (var clip in layer.SyncedLayerMotionOverrides.Values.Where(m => m != null).SelectMany(m => m.AllReachableNodes()).OfType<VirtualClip>()) set.UnionWith(Bindings(clip));
             return set;
         }
 
@@ -831,16 +949,23 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         {
             var set = new HashSet<EditorCurveBinding>();
             if (layer.StateMachine == null) return set;
-            foreach (var clip in layer.StateMachine.AllReachableNodes().OfType<VirtualClip>())
-            {
-                set.UnionWith(clip.GetFloatCurveBindings().Select(Whole));
-                set.UnionWith(clip.GetObjectCurveBindings());
-            }
+            foreach (var clip in layer.StateMachine.AllReachableNodes().OfType<VirtualClip>()) set.UnionWith(Bindings(clip));
             return set;
         }
 
-        // Unity animates a Transform's position, rotation (Euler or quaternion curves alike) and scale as one value each: a layer
-        // that writes position x owns the whole position, so x and y in two layers overlap.
+        // Stands for the muscles of a pose VRChat plays itself: it does so for the SDK's proxy clips, which NDMF gives no curves.
+        private static readonly EditorCurveBinding OwnPose = EditorCurveBinding.FloatCurve("", typeof(Animator), "");
+
+        private static IEnumerable<EditorCurveBinding> Bindings(VirtualClip clip) =>
+            clip.IsMarkerClip ? new[] { OwnPose } : clip.GetFloatCurveBindings().Select(Whole).Concat(clip.GetObjectCurveBindings());
+
+        // What a new clip can take over. The curve of a script file that now holds another class animates nothing, and NDMF throws on writing it when
+        // that class is no Unity object.
+        private static IEnumerable<EditorCurveBinding> Writable(VirtualClip clip) =>
+            clip.GetFloatCurveBindings().Where(b => typeof(UnityEngine.Object).IsAssignableFrom(b.type));
+
+        // Unity animates a Transform's position, rotation (Euler or quaternion alike) and scale as one value each: a layer writing position x owns
+        // the whole position, so x and y in two layers overlap.
         internal static EditorCurveBinding Whole(EditorCurveBinding binding)
         {
             if (binding.type != typeof(Transform)) return binding;
@@ -851,14 +976,12 @@ namespace ResearchOutpost.AvatarTextureOptimizer.Editor
         }
     }
 
-    // Facts about animation keys that several passes rely on.
     internal static class CurveFacts
     {
-        // A tangent that keeps the value level into or out of a key: zero, or stepped (Unity writes stepped keys as +Infinity).
+        // Keeps the value level into or out of a key: zero, or stepped (Unity writes stepped keys as +Infinity).
         internal static bool Flat(float tangent) => tangent == 0 || float.IsPositiveInfinity(tangent);
 
-        // Keys that hold one value for all time: at least one key, and every key equal to the first (Equals) with flat or
-        // stepped tangents; a finite slope would bulge between keys.
+        // Every key equal to the first (Equals) with flat or stepped tangents; a finite slope would bulge between keys.
         internal static bool HoldsOneValue(Keyframe[] keys) =>
             keys != null && keys.Length > 0 &&
             (keys.Length == 1 || keys.All(k => k.value.Equals(keys[0].value) && Flat(k.inTangent) && Flat(k.outTangent)));
